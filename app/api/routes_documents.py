@@ -4,12 +4,18 @@ from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 
 from app.core.config import Settings, get_settings
 from app.core.logging import get_logger
-from app.db.chroma import ChromaAdapter, ChromaError
+from app.db.postgres import (
+    DatabaseConfigurationError,
+    DatabaseConnectionError,
+    DatabaseStorageError,
+    PostgresDatabase,
+)
 from app.db.repository import (
     DocumentNotFoundError,
     DocumentRepository,
     DuplicateDocumentError,
 )
+from app.models.chunk import ChunkValidationError
 from app.models.schemas import (
     DocumentDeleteResponse,
     DocumentListResponse,
@@ -20,18 +26,21 @@ from app.services.embedding import (
     EmbeddingAuthenticationError,
     EmbeddingError,
     EmbeddingProviderError,
-    OpenAIEmbeddingAdapter,
+    GeminiEmbeddingAdapter,
 )
 from app.services.ingestion import (
-    ChromaDeletionError,
     ChunkingError,
-    DeletionPartialConsistencyError,
     FileSizeLimitExceededError,
     FileValidationError,
     IngestionService,
     IngestionStorageError,
-    PartialConsistencyError,
     TextExtractionError,
+)
+from app.services.storage import (
+    StorageConfigurationError,
+    StorageConnectionError,
+    StorageError,
+    SupabaseStorageAdapter,
 )
 
 logger = get_logger("app.api.routes_documents")
@@ -49,15 +58,25 @@ def get_app_settings(request: Request) -> Settings:
     return get_settings()
 
 
-def read_upload_file_bytes(upload_file: UploadFile, max_bytes: int) -> bytes:
-    """Read bytes from UploadFile enforcing max_bytes limit while streaming.
+def get_app_db(request: Request) -> PostgresDatabase:
+    """Retrieve application-scoped PostgresDatabase pool manager from app state."""
+    app_db = getattr(request.app.state, "db", None)
+    if app_db is not None and isinstance(app_db, PostgresDatabase):
+        return app_db
+    settings = get_app_settings(request)
+    db = PostgresDatabase(
+        db_url=settings.SUPABASE_DB_URL,
+        max_size=settings.DB_POOL_MAX_SIZE,
+        settings=settings,
+    )
+    request.app.state.db = db
+    return db
 
-    Reads in chunks and raises FileSizeLimitExceededError immediately if cumulative
-    byte count exceeds max_bytes, without loading excess bytes into memory.
-    """
+
+def read_upload_file_bytes(upload_file: UploadFile, max_bytes: int) -> bytes:
+    """Read bytes from UploadFile enforcing max_bytes limit while streaming."""
     limit_mb = max_bytes // (1024 * 1024)
 
-    # Early fast-reject if Content-Length or file.size is known and exceeds limit
     if upload_file.size is not None and upload_file.size > max_bytes:
         raise FileSizeLimitExceededError(
             f"File size exceeds maximum allowed upload limit of {limit_mb} MB ({max_bytes} bytes)"
@@ -82,15 +101,16 @@ def read_upload_file_bytes(upload_file: UploadFile, max_bytes: int) -> bytes:
 
 def get_ingestion_service(
     settings: Settings = Depends(get_app_settings),
+    db: PostgresDatabase = Depends(get_app_db),
 ) -> IngestionService:
-    """Dependency provider for IngestionService using application-scoped settings."""
-    repository = DocumentRepository(db_path=settings.SQLITE_PATH)
-    chroma_adapter = ChromaAdapter(chroma_path=settings.CHROMA_PATH, settings=settings)
-    embedding_adapter = OpenAIEmbeddingAdapter(settings=settings)
+    """Dependency provider for IngestionService using application-scoped pool and settings."""
+    repository = DocumentRepository(db=db, settings=settings)
+    embedding_adapter = GeminiEmbeddingAdapter(settings=settings)
+    storage_adapter = SupabaseStorageAdapter(settings=settings)
     return IngestionService(
         repository=repository,
-        chroma_adapter=chroma_adapter,
         embedding_adapter=embedding_adapter,
+        storage_adapter=storage_adapter,
         settings=settings,
     )
 
@@ -104,8 +124,8 @@ def get_ingestion_service(
         400: {"model": ErrorResponse, "description": "Unsupported file type, corrupt file, or empty content"},
         409: {"model": ErrorResponse, "description": "Duplicate document content SHA-256 hash already indexed"},
         413: {"model": ErrorResponse, "description": "Uploaded file exceeds maximum allowed upload limit"},
-        500: {"model": ErrorResponse, "description": "Storage failure, partial consistency failure, or internal server error"},
-        503: {"model": ErrorResponse, "description": "Upstream OpenAI API failure during embedding generation"},
+        500: {"model": ErrorResponse, "description": "Database storage failure or internal server error"},
+        503: {"model": ErrorResponse, "description": "PostgreSQL database unavailable or upstream Gemini API failure"},
     },
 )
 def upload_document(
@@ -135,22 +155,33 @@ def upload_document(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
         ) from exc
-    except PartialConsistencyError as exc:
+    except (DatabaseConfigurationError, DatabaseConnectionError) as exc:
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=str(exc),
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="PostgreSQL database is unavailable",
         ) from exc
-    except IngestionStorageError as exc:
+    except StorageConfigurationError as exc:
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=str(exc),
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Supabase Storage is not configured",
+        ) from exc
+    except StorageConnectionError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Supabase Storage is unavailable",
         ) from exc
     except (EmbeddingProviderError, EmbeddingAuthenticationError) as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=str(exc),
         ) from exc
-    except (EmbeddingError, ChromaError) as exc:
+    except (
+        EmbeddingError,
+        DatabaseStorageError,
+        IngestionStorageError,
+        StorageError,
+        ChunkValidationError,
+    ) as exc:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Storage or embedding service failure during ingestion",
@@ -164,13 +195,25 @@ def upload_document(
     summary="List all indexed documents",
     responses={
         500: {"model": ErrorResponse, "description": "Internal storage failure during document listing"},
+        503: {"model": ErrorResponse, "description": "PostgreSQL database unavailable"},
     },
 )
 def list_documents(
     service: IngestionService = Depends(get_ingestion_service),
 ) -> DocumentListResponse:
     """List all indexed documents and their summary metadata."""
-    docs = service.list_documents()
+    try:
+        docs = service.list_documents()
+    except (DatabaseConfigurationError, DatabaseConnectionError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="PostgreSQL database is unavailable",
+        ) from exc
+    except DatabaseStorageError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Database storage failure during document listing",
+        ) from exc
     return DocumentListResponse(
         documents=[DocumentResponse.model_validate(d) for d in docs],
         total=len(docs),
@@ -186,6 +229,7 @@ def list_documents(
         400: {"model": ErrorResponse, "description": "Invalid document UUID format"},
         404: {"model": ErrorResponse, "description": "Document not found"},
         500: {"model": ErrorResponse, "description": "Internal storage failure during document retrieval"},
+        503: {"model": ErrorResponse, "description": "PostgreSQL database unavailable"},
     },
 )
 def get_document(
@@ -206,24 +250,35 @@ def get_document(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
         ) from exc
+    except (DatabaseConfigurationError, DatabaseConnectionError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="PostgreSQL database is unavailable",
+        ) from exc
+    except DatabaseStorageError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Database storage failure during document retrieval",
+        ) from exc
 
 
 @router.delete(
     "/documents/{document_id}",
     response_model=DocumentDeleteResponse,
     status_code=status.HTTP_200_OK,
-    summary="Delete document and its indexed vectors",
+    summary="Delete document and its indexed chunks",
     responses={
         400: {"model": ErrorResponse, "description": "Invalid document UUID format"},
         404: {"model": ErrorResponse, "description": "Document not found"},
-        500: {"model": ErrorResponse, "description": "Chroma deletion failure or partial consistency failure"},
+        500: {"model": ErrorResponse, "description": "Database storage failure during deletion"},
+        503: {"model": ErrorResponse, "description": "PostgreSQL database unavailable"},
     },
 )
 def delete_document(
     document_id: str,
     service: IngestionService = Depends(get_ingestion_service),
 ) -> DocumentDeleteResponse:
-    """Delete a document from SQLite and delete all corresponding chunks from ChromaDB."""
+    """Delete a document and its cascaded chunks in a single PostgreSQL transaction."""
     try:
         result = service.delete_document(document_id)
         return DocumentDeleteResponse(
@@ -241,14 +296,18 @@ def delete_document(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
         ) from exc
-    except ChromaDeletionError as exc:
+    except (DatabaseConfigurationError, DatabaseConnectionError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="PostgreSQL database is unavailable",
+        ) from exc
+    except DatabaseStorageError as exc:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=str(exc),
+            detail="Database storage failure during document deletion",
         ) from exc
-    except DeletionPartialConsistencyError as exc:
+    except StorageError as exc:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=str(exc),
+            detail="Document metadata was deleted from PostgreSQL, but deleting the stored file from Supabase Storage failed",
         ) from exc
-

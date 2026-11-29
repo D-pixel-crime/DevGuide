@@ -1,25 +1,26 @@
-"""Bounded answer-context builder and OpenAI Responses generation adapter.
+"""Bounded answer-context builder and Gemini Developer API generation adapter.
 
 This module implements:
 1. AnswerContextBuilder: Bounded context assembly adhering to MAX_CONTEXT_CHARS,
    assigning deterministic 1-based source labels [S1], [S2], ..., maintaining
    strictly application-owned source metadata, defining explicit truncation/omission
    semantics, and separating application instructions from untrusted retrieval text.
-2. OpenAIGenerationAdapter: Generation adapter isolating the official OpenAI Python SDK
-   Responses API (client.responses.create) using OPENAI_CHAT_MODEL, supporting client
-   injection, enforcing strict evidence grounding, citation directives, safe error
-   translation, and zero logging of sensitive keys, prompts, or raw payloads.
+2. GeminiGenerationAdapter: Generation adapter isolating the official Google GenAI
+   Python SDK (client.models.generate_content) using GEMINI_CHAT_MODEL, supporting
+   client injection, enforcing strict evidence grounding, citation directives, safe
+   error translation, and zero logging of sensitive keys, prompts, or raw payloads.
 """
 
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Optional, Union
 
-import openai
+from google.genai import types
 
 from app.core.config import Settings, get_settings
 from app.core.logging import get_logger
 from app.models.schemas import QuerySource
+from app.services._gemini import build_gemini_client, translate_gemini_error
 
 logger = get_logger("app.services.generation")
 
@@ -52,7 +53,7 @@ class GenerationError(Exception):
 
 
 class GenerationMissingApiKeyError(GenerationError, ValueError):
-    """Raised when OPENAI_API_KEY is missing or empty upon invoking a generation operation."""
+    """Raised when GEMINI_API_KEY is missing or empty upon invoking a generation operation."""
 
 
 # Alias matching embedding service exception naming convention
@@ -101,7 +102,7 @@ class BuiltContext:
 
 @dataclass(frozen=True)
 class GenerationResult:
-    """Stable internal result returned by OpenAIGenerationAdapter.
+    """Stable internal result returned by GeminiGenerationAdapter.
 
     Attributes:
         answer: The generated answer text extracted from the provider response.
@@ -143,14 +144,6 @@ def format_source_header(source_label: str, filename: str, page_number: Optional
     Example:
         --- Source [S1] (filename: quickstart.md, page: null) ---
         --- Source [S2] (filename: guide.pdf, page: 2) ---
-
-    Args:
-        source_label: Deterministic label string without brackets, e.g. "S1".
-        filename: Safe filename (XML-special characters will be escaped).
-        page_number: 1-based page number for PDF, None for Markdown/TXT.
-
-    Returns:
-        Formatted source header line with protected metadata.
     """
     page_str = str(page_number) if page_number is not None else "null"
     safe_filename = escape_xml(filename)
@@ -158,11 +151,7 @@ def format_source_header(source_label: str, filename: str, page_number: Optional
 
 
 def _extract_match_fields(match: Any) -> tuple[str, str, str, str, int, Optional[int], float]:
-    """Extract standard fields from a match object or dictionary.
-
-    Returns:
-        tuple of (text, document_id, filename, file_type, chunk_index, page_number, distance)
-    """
+    """Extract standard fields from a match object or dictionary."""
     if isinstance(match, dict):
         text = str(match.get("text", ""))
         document_id = str(match.get("document_id", ""))
@@ -185,14 +174,32 @@ def _extract_match_fields(match: Any) -> tuple[str, str, str, str, int, Optional
     return text, document_id, filename, file_type, chunk_index, page_number, distance
 
 
+def _extract_parts_text(parts: Any) -> str:
+    """Concatenate non-thought text parts from candidate content parts."""
+    if not parts:
+        return ""
+    texts: list[str] = []
+    for part in parts:
+        if isinstance(part, dict):
+            if part.get("thought") is True:
+                continue
+            txt = part.get("text")
+        else:
+            if getattr(part, "thought", False) is True:
+                continue
+            txt = getattr(part, "text", None)
+        if isinstance(txt, str) and txt:
+            texts.append(txt)
+    return "".join(texts).strip()
+
+
 def extract_response_text(response: Any) -> str:
-    """Extract non-empty output text from OpenAI Responses API response safely.
+    """Extract non-empty output text from Gemini GenerateContentResponse safely.
 
     Handles:
-    - Official Responses API Response with output_text property.
-    - Responses API Response output list containing ResponseOutputMessage.
-    - Dictionary structures mimicking Responses API outputs.
-    - Fallback choices structure for test doubles.
+    - Official GenerateContentResponse with `.text` property.
+    - Structured `response.candidates[0].content.parts` objects (excluding thought parts).
+    - Dictionary structures mimicking Gemini responses.
 
     Args:
         response: Provider response object or dict.
@@ -206,52 +213,39 @@ def extract_response_text(response: Any) -> str:
     if response is None:
         raise InvalidGenerationResponseError("Response from generation provider is None")
 
-    # 1. Official OpenAI Responses API convenience property: response.output_text
-    if hasattr(response, "output_text"):
-        output_text = response.output_text
-        if isinstance(output_text, str) and output_text.strip():
-            return output_text.strip()
+    # 1. Official Gemini SDK GenerateContentResponse.text property
+    if hasattr(response, "text"):
+        try:
+            text_val = response.text
+        except Exception:
+            text_val = None
+        if isinstance(text_val, str) and text_val.strip():
+            return text_val.strip()
 
-    # 2. Iterate output items if output_text was empty or not directly provided
-    if hasattr(response, "output") and response.output:
-        texts: list[str] = []
-        for item in response.output:
-            item_type = getattr(item, "type", None)
-            if item_type == "message":
-                content = getattr(item, "content", [])
-                for block in content:
-                    block_type = getattr(block, "type", None)
-                    if block_type in ("output_text", "text"):
-                        txt = getattr(block, "text", None)
-                        if txt and isinstance(txt, str):
-                            texts.append(txt)
-        combined = "".join(texts).strip()
+    # 2. Structured candidates[0].content.parts fallback
+    candidates = getattr(response, "candidates", None) if hasattr(response, "candidates") else None
+    if candidates:
+        first_candidate = candidates[0]
+        content = getattr(first_candidate, "content", None)
+        parts = getattr(content, "parts", None) if content is not None else None
+        combined = _extract_parts_text(parts)
         if combined:
             return combined
 
-    # 3. Handle dictionary response structures
+    # 3. Dictionary response structures
     if isinstance(response, dict):
-        if "output_text" in response and isinstance(response["output_text"], str) and response["output_text"].strip():
-            return response["output_text"].strip()
-        if "output" in response and isinstance(response["output"], list):
-            texts = []
-            for item in response["output"]:
-                if isinstance(item, dict) and item.get("type") == "message":
-                    for block in item.get("content", []):
-                        if isinstance(block, dict) and block.get("type") in ("output_text", "text"):
-                            txt = block.get("text")
-                            if txt and isinstance(txt, str):
-                                texts.append(txt)
-            combined = "".join(texts).strip()
-            if combined:
-                return combined
-
-    # 4. Fallback for ChatCompletion-like test doubles with choices
-    if hasattr(response, "choices") and response.choices:
-        first = response.choices[0]
-        msg = getattr(first, "message", None)
-        if msg and hasattr(msg, "content") and isinstance(msg.content, str) and msg.content.strip():
-            return msg.content.strip()
+        dict_text = response.get("text")
+        if isinstance(dict_text, str) and dict_text.strip():
+            return dict_text.strip()
+        dict_candidates = response.get("candidates")
+        if isinstance(dict_candidates, list) and dict_candidates:
+            first = dict_candidates[0]
+            if isinstance(first, dict):
+                content = first.get("content")
+                parts = content.get("parts") if isinstance(content, dict) else None
+                combined = _extract_parts_text(parts)
+                if combined:
+                    return combined
 
     raise InvalidGenerationResponseError("Generation response contained no valid, non-empty text content")
 
@@ -293,27 +287,7 @@ class AnswerContextBuilder:
         max_context_chars: Optional[int] = None,
         allow_truncation: bool = False,
     ) -> BuiltContext:
-        """Build bounded answer context from question and retrieved matches.
-
-        Defaults to complete-chunk omission (allow_truncation=False) per docs/ARCHITECTURE.md Section 6.2.
-        When a chunk cannot fit entirely within the remaining budget, it is completely omitted,
-        receives no label or QuerySource, and subsequent chunks are omitted to preserve deterministic order.
-
-        Args:
-            question: User question string.
-            matches: Sequence of retrieved match objects or dictionaries.
-            max_context_chars: Optional character limit override (defaults to Settings.MAX_CONTEXT_CHARS).
-            allow_truncation: If False (default), candidate passage exceeding budget will be omitted completely.
-                If True (explicitly requested), candidate passage exceeding remaining budget will be truncated
-                to fill remaining character capacity (if budget allows at least header + 1 char).
-
-        Returns:
-            BuiltContext containing formatted context_text, sources list, and length metrics.
-
-        Raises:
-            TypeError: If question is not a string.
-            ValueError: If max_context_chars <= 0.
-        """
+        """Build bounded answer context from question and retrieved matches."""
         if not isinstance(question, str):
             raise TypeError(f"question must be a string, got {type(question).__name__}")
 
@@ -338,7 +312,6 @@ class AnswerContextBuilder:
         for match in matches:
             text, doc_id, filename, file_type, chunk_idx, page_no, dist = _extract_match_fields(match)
 
-            # Determine next 1-based source label for the candidate
             candidate_label = f"S{len(included_sources) + 1}"
             header = format_source_header(candidate_label, filename, page_no)
             separator = "\n\n" if included_blocks else ""
@@ -346,7 +319,6 @@ class AnswerContextBuilder:
 
             remaining_budget = limit - current_total_chars - separator_len
             if remaining_budget <= 0:
-                # No budget left at all; omit this and all subsequent matches
                 break
 
             safe_text = escape_xml(text)
@@ -354,7 +326,6 @@ class AnswerContextBuilder:
             block_len = len(full_block)
 
             if block_len <= remaining_budget:
-                # The candidate match fits completely
                 included_blocks.append(full_block)
                 included_sources.append(
                     QuerySource(
@@ -370,8 +341,6 @@ class AnswerContextBuilder:
                 )
                 current_total_chars += separator_len + block_len
             elif allow_truncation:
-                # Candidate exceeds budget, but truncation is explicitly requested.
-                # Must fit at least the header, newline, and at least 1 character of passage text.
                 header_overhead = len(header) + 1
                 if remaining_budget > header_overhead:
                     avail_chars = remaining_budget - header_overhead
@@ -396,12 +365,8 @@ class AnswerContextBuilder:
                             )
                         )
                         current_total_chars += separator_len + len(truncated_block)
-                # After truncation (or if even header didn't fit), budget is exhausted
                 break
             else:
-                # Default behavior: complete-chunk omission (allow_truncation=False).
-                # Chunk exceeds budget, so omit it completely and cease processing
-                # subsequent chunks to preserve deterministic retrieval order.
                 break
 
         context_text = "\n\n".join(included_blocks)
@@ -417,24 +382,11 @@ class AnswerContextBuilder:
         )
 
     def format_user_prompt(self, question: str, context_text: str) -> str:
-        """Format user input prompt separating untrusted context data from the question.
-
-        Retrieved text is wrapped inside explicit <documentation_context> XML tags with an
-        adversarial instruction warning, isolating it from application directives.
-        Safely prevents document-derived content from closing or forging the context wrapper.
-
-        Args:
-            question: Clean user question.
-            context_text: Formatted context string containing labeled sources.
-
-        Returns:
-            Structured prompt string ready for model input with one intact outer wrapper.
-        """
+        """Format user input prompt separating untrusted context data from the question."""
         clean_question = question.strip() if question else ""
         clean_context = context_text.strip() if context_text else ""
 
         if clean_context:
-            # Defensively ensure any unescaped wrapper closing or opening tags in raw strings cannot forge boundaries
             if "</documentation_context>" in clean_context or "<documentation_context>" in clean_context:
                 clean_context = (
                     clean_context.replace("</documentation_context>", "&lt;/documentation_context&gt;")
@@ -459,10 +411,7 @@ def build_answer_context(
     allow_truncation: bool = False,
     settings: Optional[Settings] = None,
 ) -> BuiltContext:
-    """Module-level convenience function to build bounded answer context.
-
-    Defaults to complete-chunk omission (allow_truncation=False) per architecture spec.
-    """
+    """Module-level convenience function to build bounded answer context."""
     builder = AnswerContextBuilder(settings=settings)
     return builder.build(
         question=question,
@@ -473,22 +422,22 @@ def build_answer_context(
 
 
 # ==============================================================================
-# OpenAI Responses Generation Adapter
+# Gemini Generation Adapter
 # ==============================================================================
 
 
-class OpenAIGenerationAdapter:
-    """Injectable generation adapter isolating the official OpenAI Python SDK Responses API.
+class GeminiGenerationAdapter:
+    """Injectable generation adapter isolating the official Google GenAI Python SDK.
 
     Implements:
-    - Official Responses API integration (client.responses.create) with OPENAI_CHAT_MODEL.
+    - Official Gemini Developer API integration (client.models.generate_content) with GEMINI_CHAT_MODEL.
     - Client injection for unit testing without network or paid API calls.
-    - Lazy API key validation upon invocation (startup does not require OPENAI_API_KEY).
+    - Lazy API key validation upon invocation (startup does not require GEMINI_API_KEY).
     - Separation of application instructions from untrusted retrieval passages.
     - Structured output extraction into stable internal GenerationResult.
     - Safe error translation (authentication, rate limits, timeouts, connection errors).
     - Strict logging security: NEVER logs API keys, prompts, retrieved text, or raw provider payloads.
-    - Zero external actions, agents, memory, tools, or MCP additions.
+    - Zero external actions, agents, memory, tools, or function calling.
     """
 
     def __init__(
@@ -502,8 +451,8 @@ class OpenAIGenerationAdapter:
         """Initialize generation adapter without requiring API key at startup.
 
         Args:
-            api_key: Optional explicit OpenAI API key.
-            model: Optional model override (defaults to Settings.OPENAI_CHAT_MODEL).
+            api_key: Optional explicit Gemini API key.
+            model: Optional model override (defaults to Settings.GEMINI_CHAT_MODEL).
             client: Optional injectable client double for testing.
             settings: Optional Settings instance.
             system_instructions: Optional custom system instructions.
@@ -520,7 +469,7 @@ class OpenAIGenerationAdapter:
         if self._model is not None:
             return self._model
         settings = self._settings if self._settings is not None else get_settings()
-        return settings.OPENAI_CHAT_MODEL
+        return settings.GEMINI_CHAT_MODEL
 
     @property
     def system_instructions(self) -> str:
@@ -530,25 +479,20 @@ class OpenAIGenerationAdapter:
         return DEFAULT_SYSTEM_INSTRUCTIONS
 
     def _get_client(self) -> Any:
-        """Resolve or lazily initialize the OpenAI client.
+        """Resolve or lazily initialize the Gemini client.
 
         Raises:
-            MissingApiKeyError: If no client was injected and OPENAI_API_KEY is missing or empty.
+            MissingApiKeyError: If no client was injected and GEMINI_API_KEY is missing or empty.
         """
         if self._client is not None:
             return self._client
 
-        key = self._explicit_api_key
-        if not key:
-            settings = self._settings if self._settings is not None else get_settings()
-            key = settings.OPENAI_API_KEY
-
-        if not key or not key.strip():
-            raise MissingApiKeyError(
-                "OPENAI_API_KEY is not set or empty. A valid API key is required to perform generation operations."
-            )
-
-        self._client = openai.OpenAI(api_key=key.strip())
+        self._client = build_gemini_client(
+            explicit_api_key=self._explicit_api_key,
+            settings=self._settings,
+            missing_key_error_cls=MissingApiKeyError,
+            operation_label="generation operations",
+        )
         return self._client
 
     def format_user_input(self, question: str, context_text: str) -> str:
@@ -563,9 +507,7 @@ class OpenAIGenerationAdapter:
         system_instructions: Optional[str] = None,
         model: Optional[str] = None,
     ) -> dict[str, Any]:
-        """Construct the exact request payload for client.responses.create.
-
-        Useful for deterministic testing of request construction without invocation.
+        """Construct the exact request payload for client.models.generate_content.
 
         Args:
             question: Non-empty question string.
@@ -574,7 +516,7 @@ class OpenAIGenerationAdapter:
             model: Optional model override.
 
         Returns:
-            Dictionary containing model, instructions, and input parameters.
+            Dictionary containing model, contents, and config parameters.
         """
         if not isinstance(question, str):
             raise TypeError(f"question must be a string, got {type(question).__name__}")
@@ -595,8 +537,10 @@ class OpenAIGenerationAdapter:
 
         return {
             "model": effective_model,
-            "instructions": effective_instructions,
-            "input": formatted_input,
+            "contents": formatted_input,
+            "config": types.GenerateContentConfig(
+                system_instruction=effective_instructions,
+            ),
         }
 
     def generate(
@@ -606,7 +550,7 @@ class OpenAIGenerationAdapter:
         system_instructions: Optional[str] = None,
         model: Optional[str] = None,
     ) -> GenerationResult:
-        """Generate grounded answer using the OpenAI Responses API.
+        """Generate grounded answer using the Gemini Developer API.
 
         Args:
             question: User question string.
@@ -638,53 +582,26 @@ class OpenAIGenerationAdapter:
         logger.info("Executing generation request (model=%s)", effective_model)
 
         try:
-            response = client.responses.create(
+            response = client.models.generate_content(
                 model=effective_model,
-                instructions=payload["instructions"],
-                input=payload["input"],
+                contents=payload["contents"],
+                config=payload["config"],
             )
-        except openai.AuthenticationError as exc:
-            logger.error("OpenAI authentication error: %s", type(exc).__name__)
-            raise GenerationAuthenticationError(
-                "OpenAI authentication failed: invalid or unauthorized API key"
-            ) from exc
-        except openai.RateLimitError as exc:
-            logger.error("OpenAI rate limit error: %s", type(exc).__name__)
-            raise GenerationProviderError(
-                "OpenAI rate limit exceeded during answer generation"
-            ) from exc
-        except openai.APITimeoutError as exc:
-            logger.error("OpenAI timeout error: %s", type(exc).__name__)
-            raise GenerationProviderError(
-                "OpenAI API request timed out during answer generation"
-            ) from exc
-        except openai.APIConnectionError as exc:
-            logger.error("OpenAI connection error: %s", type(exc).__name__)
-            raise GenerationProviderError(
-                "Failed to connect to OpenAI API during answer generation"
-            ) from exc
-        except openai.APIStatusError as exc:
-            status = getattr(exc, "status_code", "unknown")
-            logger.error("OpenAI status error: %s (status=%s)", type(exc).__name__, status)
-            raise GenerationProviderError(
-                f"OpenAI API returned status code {status} during answer generation"
-            ) from exc
-        except openai.OpenAIError as exc:
-            logger.error("OpenAI provider error: %s", type(exc).__name__)
-            raise GenerationProviderError(
-                f"OpenAI API error occurred during answer generation: {type(exc).__name__}"
-            ) from exc
         except Exception as exc:
-            logger.error("Unexpected error in generation client: %s", type(exc).__name__)
-            raise GenerationProviderError(
-                f"Unexpected error during answer generation: {type(exc).__name__}"
+            raise translate_gemini_error(
+                exc,
+                operation="answer generation",
+                auth_error_cls=GenerationAuthenticationError,
+                provider_error_cls=GenerationProviderError,
+                logger=logger,
             ) from exc
 
-        # Extract answer and raw response id safely
         answer_text = extract_response_text(response)
-        raw_response_id = getattr(response, "id", None) if hasattr(response, "id") else None
+        raw_response_id = getattr(response, "response_id", None)
+        if raw_response_id is None and hasattr(response, "id"):
+            raw_response_id = getattr(response, "id", None)
         if isinstance(response, dict) and not raw_response_id:
-            raw_response_id = response.get("id")
+            raw_response_id = response.get("response_id") or response.get("id")
 
         logger.info(
             "Generation request succeeded (model=%s, response_id=%s)",

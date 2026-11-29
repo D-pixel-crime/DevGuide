@@ -12,16 +12,20 @@ import pymupdf
 
 from app.core.config import Settings, get_settings
 from app.core.logging import get_logger
-from app.db.chroma import ChromaAdapter, ChunkRecord, ChromaStorageError
 from app.db.repository import (
-    DocumentNotFoundError,
     DocumentRepository,
     DuplicateDocumentError,
 )
-from app.models.chunk import DocumentChunk, ExtractedDocument, ExtractedPage
+from app.models.chunk import ChunkRecord, DocumentChunk, ExtractedDocument, ExtractedPage
 from app.models.document import Document
 from app.models.upload import ValidatedUpload
-from app.services.embedding import OpenAIEmbeddingAdapter
+from app.services.embedding import GeminiEmbeddingAdapter
+from app.services.storage import (
+    StorageDeletionError,
+    SupabaseStorageAdapter,
+    build_storage_path,
+    content_type_for_file_type,
+)
 
 logger = get_logger("app.services.ingestion")
 
@@ -113,21 +117,9 @@ class IngestionStorageError(IngestionError):
     """Raised when storage operations fail during document ingestion."""
 
 
-class PartialConsistencyError(IngestionStorageError):
-    """Raised when Chroma vectors persist but SQLite registration and cleanup fails."""
-
-
-class ChromaDeletionError(IngestionError):
-    """Raised when ChromaDB vector deletion fails during document deletion."""
-
-
-class DeletionPartialConsistencyError(IngestionError):
-    """Raised when Chroma vectors were deleted but SQLite metadata deletion failed."""
-
-
 @dataclass(frozen=True)
 class DocumentDeletionResult:
-    """Result of a document deletion operation across ChromaDB and SQLite."""
+    """Result of a document deletion operation in PostgreSQL."""
 
     id: str
     deleted: bool
@@ -273,7 +265,7 @@ def validate_upload(
                     raise FileContentMismatchError(
                         "PyMuPDF failed to recognize stream as valid PDF"
                     )
-        except (FileContentMismatchError, FileValidationError):
+        except FileValidationError:
             raise
         except Exception as exc:
             raise CorruptPDFError(f"Malformed or corrupt PDF file: {exc}") from exc
@@ -389,6 +381,26 @@ def extract_text(upload: ValidatedUpload) -> ExtractedDocument:
     raise UnsupportedFileTypeError(f"Unsupported file type: {upload.file_type!r}")
 
 
+def _resolve_chunk_params(
+    chunk_size: Optional[int] = None,
+    chunk_overlap: Optional[int] = None,
+) -> tuple[int, int]:
+    """Resolve and validate chunk_size and chunk_overlap parameters."""
+    settings = get_settings()
+    size = chunk_size if chunk_size is not None else settings.CHUNK_SIZE
+    overlap = chunk_overlap if chunk_overlap is not None else settings.CHUNK_OVERLAP
+
+    if size <= 0:
+        raise ChunkingError(f"chunk_size must be positive, got {size}")
+    if overlap < 0:
+        raise ChunkingError(f"chunk_overlap must be non-negative, got {overlap}")
+    if overlap >= size:
+        raise ChunkingError(
+            f"chunk_overlap ({overlap}) must be strictly smaller than chunk_size ({size})"
+        )
+    return size, overlap
+
+
 def chunk_text(
     text: str,
     chunk_size: Optional[int] = None,
@@ -407,18 +419,7 @@ def chunk_text(
     Raises:
         ChunkingError: If chunk_size <= 0, chunk_overlap < 0, or chunk_overlap >= chunk_size.
     """
-    settings = get_settings()
-    size = chunk_size if chunk_size is not None else settings.CHUNK_SIZE
-    overlap = chunk_overlap if chunk_overlap is not None else settings.CHUNK_OVERLAP
-
-    if size <= 0:
-        raise ChunkingError(f"chunk_size must be positive, got {size}")
-    if overlap < 0:
-        raise ChunkingError(f"chunk_overlap must be non-negative, got {overlap}")
-    if overlap >= size:
-        raise ChunkingError(
-            f"chunk_overlap ({overlap}) must be strictly smaller than chunk_size ({size})"
-        )
+    size, overlap = _resolve_chunk_params(chunk_size, chunk_overlap)
 
     if not text:
         return []
@@ -465,19 +466,7 @@ def chunk_document(
     Raises:
         ChunkingError: If chunking parameters are invalid.
     """
-    settings = get_settings()
-    size = chunk_size if chunk_size is not None else settings.CHUNK_SIZE
-    overlap = chunk_overlap if chunk_overlap is not None else settings.CHUNK_OVERLAP
-
-    # Validate parameters early before processing pages
-    if size <= 0:
-        raise ChunkingError(f"chunk_size must be positive, got {size}")
-    if overlap < 0:
-        raise ChunkingError(f"chunk_overlap must be non-negative, got {overlap}")
-    if overlap >= size:
-        raise ChunkingError(
-            f"chunk_overlap ({overlap}) must be strictly smaller than chunk_size ({size})"
-        )
+    size, overlap = _resolve_chunk_params(chunk_size, chunk_overlap)
 
     pages = document.pages if isinstance(document, ExtractedDocument) else list(document)
     all_chunks: list[DocumentChunk] = []
@@ -502,16 +491,16 @@ def chunk_document(
 class IngestionService:
     """Orchestration service for document ingestion, retrieval, and deletion.
 
-    Coordinates document upload validation, duplicate short-circuiting, text extraction,
-    deterministic chunking, vector embedding generation, ChromaDB vector indexing,
-    and SQLite metadata registration with partial failure compensation.
+    Coordinates document upload validation, duplicate short-circuiting, Supabase Storage
+    retention of original bytes, text extraction, deterministic chunking, vector embedding
+    generation, and transactional PostgreSQL persistence of metadata and pgvector chunks.
     """
 
     def __init__(
         self,
         repository: Optional[DocumentRepository] = None,
-        chroma_adapter: Optional[ChromaAdapter] = None,
-        embedding_adapter: Optional[OpenAIEmbeddingAdapter] = None,
+        embedding_adapter: Optional[GeminiEmbeddingAdapter] = None,
+        storage_adapter: Optional[SupabaseStorageAdapter] = None,
         settings: Optional[Settings] = None,
         chunk_size: Optional[int] = None,
         chunk_overlap: Optional[int] = None,
@@ -521,38 +510,35 @@ class IngestionService:
         self._repository = (
             repository
             if repository is not None
-            else DocumentRepository(db_path=self._settings.SQLITE_PATH)
-        )
-        self._chroma_adapter = (
-            chroma_adapter
-            if chroma_adapter is not None
-            else ChromaAdapter(
-                chroma_path=self._settings.CHROMA_PATH,
-                settings=self._settings,
-            )
+            else DocumentRepository(settings=self._settings)
         )
         self._embedding_adapter = (
             embedding_adapter
             if embedding_adapter is not None
-            else OpenAIEmbeddingAdapter(settings=self._settings)
+            else GeminiEmbeddingAdapter(settings=self._settings)
+        )
+        self._storage_adapter = (
+            storage_adapter
+            if storage_adapter is not None
+            else SupabaseStorageAdapter(settings=self._settings)
         )
         self._chunk_size = chunk_size
         self._chunk_overlap = chunk_overlap
 
     @property
     def repository(self) -> DocumentRepository:
-        """Configured SQLite document repository."""
+        """Configured PostgreSQL document repository."""
         return self._repository
 
     @property
-    def chroma_adapter(self) -> ChromaAdapter:
-        """Configured ChromaDB vector-store adapter."""
-        return self._chroma_adapter
+    def embedding_adapter(self) -> GeminiEmbeddingAdapter:
+        """Configured Gemini embedding adapter."""
+        return self._embedding_adapter
 
     @property
-    def embedding_adapter(self) -> OpenAIEmbeddingAdapter:
-        """Configured OpenAI embedding adapter."""
-        return self._embedding_adapter
+    def storage_adapter(self) -> SupabaseStorageAdapter:
+        """Configured Supabase Storage adapter."""
+        return self._storage_adapter
 
     @property
     def chunk_size(self) -> int:
@@ -568,6 +554,23 @@ class IngestionService:
             return self._chunk_overlap
         return self._settings.CHUNK_OVERLAP
 
+    def _best_effort_delete_storage_object(
+        self,
+        document_id: str,
+        storage_path: str,
+    ) -> None:
+        """Attempt to delete an uploaded Storage object after a post-upload failure."""
+        try:
+            self._storage_adapter.delete_object(storage_path)
+        except Exception as cleanup_exc:
+            logger.error(
+                "Failed to clean up Supabase Storage object after ingestion failure "
+                "(document_id=%s, storage_path=%s, operation=cleanup_delete): %s",
+                document_id,
+                storage_path,
+                type(cleanup_exc).__name__,
+            )
+
     def ingest_document(
         self,
         filename: str,
@@ -577,34 +580,12 @@ class IngestionService:
 
         Pipeline:
         1. validate_upload: validates filename, size, file_type, content consistency, sha256.
-        2. Duplicate check by SHA-256 against SQLite; short-circuit before expensive embedding work.
-        3. extract_text: extracts text from PDF (PyMuPDF) or MD/TXT (UTF-8).
-        4. Generate document UUID.
-        5. chunk_document with document_id, preserving page boundaries.
-        6. Embed chunks using OpenAI embedding adapter.
-        7. Insert chunk records into ChromaDB vector store.
-        8. Register document metadata in SQLite documents table.
-           If Chroma vector insertion fails, SQLite metadata is never registered.
-           If Chroma succeeds but SQLite registration fails, attempt best-effort vector deletion.
-           If vector cleanup fails, report PartialConsistencyError.
-        9. Store document-level metadata only; never persist original upload bytes.
-
-        Args:
-            filename: Original uploaded filename.
-            content: Raw uploaded file bytes.
-
-        Returns:
-            Created typed Document instance.
-
-        Raises:
-            FileValidationError: If file validation checks fail.
-            DuplicateDocumentError: If document with identical SHA-256 already exists.
-            TextExtractionError: If text extraction fails.
-            ChunkingError: If chunking fails or produces zero chunks.
-            EmbeddingError: If embedding generation fails.
-            ChromaStorageError: If ChromaDB vector write fails.
-            PartialConsistencyError: If Chroma succeeds but SQLite fails and cleanup fails.
-            IngestionStorageError: If Chroma succeeds but SQLite registration fails and cleanup succeeds.
+        2. Duplicate check by SHA-256 against PostgreSQL; reject before uploading a second object.
+        3. Generate document UUID and server-generated storage path '<document_uuid>/<safe_filename>'.
+        4. Upload original bytes to private Supabase Storage bucket.
+        5. extract_text, chunk_document, and embed chunks.
+        6. Persist document metadata (with storage_path) and embedded chunks in one PostgreSQL transaction.
+        7. If any post-upload step or PostgreSQL write fails, attempt to remove the uploaded Storage object.
         """
         # 1. Validation
         upload = validate_upload(
@@ -613,135 +594,94 @@ class IngestionService:
             max_upload_mb=self._settings.MAX_UPLOAD_MB,
         )
 
-        # 2. Duplicate check by SHA-256 before expensive extraction and embedding
+        # 2. Duplicate check by SHA-256 before creating a stored object or embedding
         existing_doc = self._repository.get_document_by_content_sha256(upload.content_sha256)
         if existing_doc is not None:
             raise DuplicateDocumentError(
                 f"Document with identical content SHA-256 hash already exists (ID: {existing_doc.id})"
             )
 
-        # 3. Extraction
-        extracted_doc = extract_text(upload)
-
-        # 4. Generate document UUID
+        # 3. Generate document UUID and server-controlled storage path
         doc_id = str(uuid.uuid4())
+        storage_path = build_storage_path(doc_id, upload.filename)
 
-        # 5. Chunking
-        chunks = chunk_document(
-            extracted_doc,
-            chunk_size=self.chunk_size,
-            chunk_overlap=self.chunk_overlap,
-            document_id=doc_id,
+        # 4. Upload original bytes to private Supabase Storage bucket
+        self._storage_adapter.upload_bytes(
+            storage_path=storage_path,
+            content=upload.content,
+            content_type=content_type_for_file_type(upload.file_type),
         )
-        if not chunks:
-            raise EmptyExtractionError("Document produced 0 text chunks")
 
-        # 6. Embedding
-        texts = [chunk.text for chunk in chunks]
-        embeddings = self._embedding_adapter.embed_texts(texts)
-
-        # 7. Insert Chroma vectors
-        chunk_records = [
-            ChunkRecord.from_document_chunk(
-                chunk=chunk,
-                embedding=emb,
-                filename=upload.filename,
-                file_type=upload.file_type,
-            )
-            for chunk, emb in zip(chunks, embeddings)
-        ]
-        self._chroma_adapter.add_chunks(chunk_records)
-
-        # 8. Register SQLite metadata with compensation on failure
         try:
-            doc = self._repository.create_document(
+            # 5. Extraction, chunking, and embedding
+            extracted_doc = extract_text(upload)
+
+            chunks = chunk_document(
+                extracted_doc,
+                chunk_size=self.chunk_size,
+                chunk_overlap=self.chunk_overlap,
+                document_id=doc_id,
+            )
+            if not chunks:
+                raise EmptyExtractionError("Document produced 0 text chunks")
+
+            texts = [chunk.text for chunk in chunks]
+            embeddings = self._embedding_adapter.embed_texts(texts)
+
+            # 6. Persist document and chunks atomically in PostgreSQL
+            chunk_records = [
+                ChunkRecord.from_document_chunk(
+                    chunk=chunk,
+                    embedding=emb,
+                    filename=upload.filename,
+                    file_type=upload.file_type,
+                )
+                for chunk, emb in zip(chunks, embeddings)
+            ]
+            return self._repository.create_document_with_chunks(
                 filename=upload.filename,
                 file_type=upload.file_type,
                 content_sha256=upload.content_sha256,
-                chunk_count=len(chunks),
+                chunks=chunk_records,
                 document_id=doc_id,
+                storage_path=storage_path,
             )
-        except Exception as sql_exc:
-            logger.error(
-                "SQLite metadata insertion failed for document %s: %s. Initiating best-effort cleanup.",
-                doc_id,
-                type(sql_exc).__name__,
+        except Exception:
+            # 7. Compensation: remove uploaded Storage object on any failure after upload
+            self._best_effort_delete_storage_object(
+                document_id=doc_id,
+                storage_path=storage_path,
             )
-            cleanup_failed = False
-            try:
-                self._chroma_adapter.delete_records_by_document(doc_id)
-                logger.info("Best-effort vector cleanup succeeded for document %s", doc_id)
-            except Exception as cleanup_exc:
-                cleanup_failed = True
-                logger.critical(
-                    "Best-effort vector cleanup failed for document %s: %s",
-                    doc_id,
-                    type(cleanup_exc).__name__,
-                )
-
-            if cleanup_failed:
-                raise PartialConsistencyError(
-                    "Partial consistency failure: vectors persisted in ChromaDB but SQLite metadata insertion failed and vector cleanup could not be completed"
-                ) from sql_exc
-
-            if isinstance(sql_exc, DuplicateDocumentError):
-                raise sql_exc
-
-            raise IngestionStorageError(
-                f"Failed to register document metadata in SQLite: {type(sql_exc).__name__}"
-            ) from sql_exc
-
-        return doc
+            raise
 
     def delete_document(self, document_id: str) -> DocumentDeletionResult:
-        """Delete a document and its corresponding vector chunks.
-
-        1. Verify existence in SQLite. Raises DocumentNotFoundError (404) if missing.
-        2. Delete Chroma vectors first using canonical doc.id. If Chroma deletion fails, abort and preserve SQLite metadata.
-        3. Delete SQLite metadata using canonical doc.id. If Chroma succeeds but SQLite fails, report PartialConsistencyError.
-        4. Return DocumentDeletionResult with canonical doc.id.
-
-        Args:
-            document_id: UUID string of the document to delete.
-
-        Returns:
-            DocumentDeletionResult with canonical lowercase id, deleted=True, and chunks_removed.
-
-        Raises:
-            DocumentNotFoundError: If document does not exist in SQLite.
-            ValueError: If document_id is not a valid UUID string.
-            ChromaDeletionError: If deleting vectors from ChromaDB fails.
-            DeletionPartialConsistencyError: If Chroma vectors deleted but SQLite deletion fails.
-        """
-        # 1. Existence check in SQLite (normalizes document_id into canonical lowercase UUID)
-        doc = self._repository.get_document(document_id)
-        canonical_id = doc.id
-
-        # 2. Delete Chroma vectors first using canonical doc.id
-        try:
-            chunks_removed = self._chroma_adapter.delete_records_by_document(canonical_id)
-        except Exception as chroma_exc:
-            logger.error(
-                "Failed to delete ChromaDB vectors for document %s: %s. Aborting metadata deletion.",
-                canonical_id,
-                type(chroma_exc).__name__,
+        """Delete a document and its cascaded vector chunks, then remove its Storage object."""
+        if hasattr(self._repository, "delete_document_returning_details"):
+            canonical_id, chunks_removed, storage_path = (
+                self._repository.delete_document_returning_details(document_id)
             )
-            raise ChromaDeletionError(
-                "Failed to delete vectors from ChromaDB. Document metadata deletion aborted."
-            ) from chroma_exc
-
-        # 3. Delete SQLite metadata using canonical doc.id
-        try:
-            self._repository.delete_document(canonical_id)
-        except Exception as sql_exc:
-            logger.critical(
-                "Partial consistency failure: vectors deleted from ChromaDB for document %s, but failed to delete SQLite metadata record: %s",
-                canonical_id,
-                type(sql_exc).__name__,
+        else:
+            doc = self._repository.get_document(document_id)
+            storage_path = getattr(doc, "storage_path", None)
+            canonical_id, chunks_removed = (
+                self._repository.delete_document_returning_count(document_id)
             )
-            raise DeletionPartialConsistencyError(
-                "Partial consistency failure: vectors deleted from ChromaDB but failed to delete SQLite metadata record."
-            ) from sql_exc
+
+        if storage_path:
+            try:
+                self._storage_adapter.delete_object(storage_path)
+            except Exception as exc:
+                logger.error(
+                    "Failed to delete document object from Supabase Storage after PostgreSQL deletion "
+                    "(document_id=%s, storage_path=%s, operation=delete): %s",
+                    canonical_id,
+                    storage_path,
+                    type(exc).__name__,
+                )
+                raise StorageDeletionError(
+                    f"Document '{canonical_id}' was deleted from PostgreSQL, "
+                    "but removing its file from Supabase Storage failed"
+                ) from exc
 
         return DocumentDeletionResult(
             id=canonical_id,

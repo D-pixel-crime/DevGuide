@@ -1,7 +1,6 @@
 """Application configuration using Pydantic Settings v2."""
 
 from functools import lru_cache
-from pathlib import Path
 from typing import Optional
 
 from pydantic import Field, field_validator, model_validator
@@ -19,12 +18,14 @@ class Settings(BaseSettings):
 
     APP_HOST: str = "127.0.0.1"
     APP_PORT: int = Field(default=8000, ge=1, le=65535)
-    DATA_DIR: Path = Path("./data")
-    SQLITE_PATH: Path = Path("./data/devguide.db")
-    CHROMA_PATH: Path = Path("./data/chroma")
-    OPENAI_API_KEY: Optional[str] = None
-    OPENAI_EMBEDDING_MODEL: str = "text-embedding-3-small"
-    OPENAI_CHAT_MODEL: str = "gpt-6-luna"
+    SUPABASE_DB_URL: Optional[str] = None
+    DB_POOL_MAX_SIZE: int = Field(default=5, ge=1)
+    SUPABASE_URL: Optional[str] = None
+    SUPABASE_SERVICE_ROLE_KEY: Optional[str] = None
+    SUPABASE_STORAGE_BUCKET: str = "devguide-documents"
+    GEMINI_API_KEY: Optional[str] = None
+    GEMINI_EMBEDDING_MODEL: str = "gemini-embedding-001"
+    GEMINI_CHAT_MODEL: str = "gemini-3.5-flash-lite"
     CHUNK_SIZE: int = Field(default=1000, gt=0)
     CHUNK_OVERLAP: int = Field(default=150, ge=0)
     EMBEDDING_BATCH_SIZE: int = Field(default=64, gt=0)
@@ -41,6 +42,23 @@ class Settings(BaseSettings):
         if not v or not v.strip():
             raise ValueError("APP_HOST must not be empty")
         return v
+
+    @field_validator("SUPABASE_DB_URL", "SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY")
+    @classmethod
+    def normalize_optional_secret_or_url(cls, v: Optional[str]) -> Optional[str]:
+        """Normalize empty or whitespace-only optional URL/key strings to None."""
+        if v is None:
+            return None
+        stripped = v.strip()
+        return stripped if stripped else None
+
+    @field_validator("SUPABASE_STORAGE_BUCKET")
+    @classmethod
+    def validate_supabase_storage_bucket(cls, v: str) -> str:
+        """Ensure SUPABASE_STORAGE_BUCKET is non-empty and trimmed."""
+        if not v or not v.strip():
+            raise ValueError("SUPABASE_STORAGE_BUCKET must not be empty")
+        return v.strip()
 
     @model_validator(mode="after")
     def validate_relationships(self) -> "Settings":

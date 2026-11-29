@@ -1,18 +1,13 @@
-"""Database and storage adapters for DevGuide."""
+"""Database and PostgreSQL/pgvector repository layer for DevGuide."""
 
-from app.db.chroma import (
-    DEFAULT_COLLECTION_NAME,
-    HNSW_SPACE_COSINE,
-    ChromaAdapter,
-    ChromaError,
-    ChromaReadinessError,
-    ChromaStorageError,
-    ChromaValidationError,
-    ChunkRecord,
-    StoredChunkRecord,
-    VectorSearchResult,
-    check_chroma_readiness,
-    format_chunk_id,
+from app.db.postgres import (
+    DatabaseConfigurationError,
+    DatabaseConnectionError,
+    DatabaseError,
+    DatabaseStorageError,
+    PostgresDatabase,
+    check_postgres_readiness,
+    configure_pgvector_connection,
 )
 from app.db.repository import (
     DocumentNotFoundError,
@@ -20,34 +15,29 @@ from app.db.repository import (
     DocumentRepositoryError,
     DuplicateDocumentError,
 )
-from app.db.sqlite import (
-    DOCUMENTS_TABLE_NAME,
-    check_sqlite_readiness,
-    get_connection,
-    init_db,
+from app.models.chunk import (
+    ChunkRecord,
+    ChunkValidationError,
+    StoredChunkRecord,
+    VectorSearchResult,
+    format_chunk_id,
 )
 
 __all__ = [
-    # SQLite
-    "DOCUMENTS_TABLE_NAME",
+    "DatabaseError",
+    "DatabaseConfigurationError",
+    "DatabaseConnectionError",
+    "DatabaseStorageError",
+    "PostgresDatabase",
+    "check_postgres_readiness",
+    "configure_pgvector_connection",
     "DocumentNotFoundError",
     "DocumentRepository",
     "DocumentRepositoryError",
     "DuplicateDocumentError",
-    "check_sqlite_readiness",
-    "get_connection",
-    "init_db",
-    # ChromaDB
-    "DEFAULT_COLLECTION_NAME",
-    "HNSW_SPACE_COSINE",
-    "ChromaAdapter",
-    "ChromaError",
-    "ChromaValidationError",
-    "ChromaStorageError",
-    "ChromaReadinessError",
     "ChunkRecord",
+    "ChunkValidationError",
     "VectorSearchResult",
     "StoredChunkRecord",
     "format_chunk_id",
-    "check_chroma_readiness",
 ]

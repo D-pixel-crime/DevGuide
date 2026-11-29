@@ -1,35 +1,31 @@
 """Health and readiness probe endpoints."""
 
-import pathlib
 from collections.abc import Callable
-from typing import Any, Optional, Union
+from typing import Any, Optional
 
 from fastapi import APIRouter, Request, Response, status
 
 from app.core.config import Settings, get_settings
-from app.db.chroma import check_chroma_readiness
-from app.db.sqlite import check_sqlite_readiness
+from app.db.postgres import PostgresDatabase, check_postgres_readiness
 
 router = APIRouter(tags=["Health & Readiness"])
 
-EVALUATED_COMPONENTS = ("sqlite", "chromadb")
-
-
-def default_chromadb_check(
-    chroma_path: Optional[Union[pathlib.Path, str]] = None,
-) -> str:
-    """Check ChromaDB readiness without creating storage paths as a side effect."""
-    return check_chroma_readiness(chroma_path)
+EVALUATED_COMPONENTS = ("postgres",)
 
 
 def get_default_readiness_checks(
     settings: Optional[Settings] = None,
+    db: Optional[PostgresDatabase] = None,
 ) -> dict[str, Callable[[], Any]]:
-    """Return the default readiness check callables for local storage dependencies."""
+    """Return the default readiness check callables for PostgreSQL."""
+    if db is not None:
+        return {"postgres": db.check_readiness}
     target_settings = settings if settings is not None else get_settings()
     return {
-        "sqlite": lambda: check_sqlite_readiness(target_settings.SQLITE_PATH),
-        "chromadb": lambda: check_chroma_readiness(target_settings.CHROMA_PATH),
+        "postgres": lambda: check_postgres_readiness(
+            db_url=target_settings.SUPABASE_DB_URL,
+            max_size=target_settings.DB_POOL_MAX_SIZE,
+        ),
     }
 
 
@@ -37,7 +33,7 @@ def get_default_readiness_checks(
 def healthz() -> dict[str, str]:
     """Process liveness probe confirming the application process is running.
 
-    This check is completely decoupled from SQLite, ChromaDB, OpenAI,
+    This check is completely decoupled from PostgreSQL, Gemini,
     or any external services.
     """
     return {"status": "ok"}
@@ -45,20 +41,21 @@ def healthz() -> dict[str, str]:
 
 @router.get("/readyz", summary="Readiness probe")
 def readyz(request: Request, response: Response) -> dict[str, Any]:
-    """Readiness probe verifying local storage dependencies.
+    """Readiness probe verifying PostgreSQL connectivity with SELECT 1.
 
-    Only checks SQLite and ChromaDB availability. OpenAI is never checked
-    and a missing or empty OPENAI_API_KEY does not affect readiness.
+    Gemini is never checked and a missing or empty GEMINI_API_KEY does not
+    affect readiness.
 
-    Returns HTTP 200 with status 'ready' when all checks succeed.
-    Returns HTTP 503 with status 'not_ready' if any check fails or is uninitialized.
+    Returns HTTP 200 with status 'ready' when PostgreSQL check succeeds.
+    Returns HTTP 503 with status 'not_ready' if the check fails or is uninitialized.
     """
     checks_map: dict[str, Callable[[], Any]] | None = getattr(
         request.app.state, "readiness_checks", None
     )
     if checks_map is None:
         app_settings = getattr(request.app.state, "settings", None)
-        checks_map = get_default_readiness_checks(app_settings)
+        app_db = getattr(request.app.state, "db", None)
+        checks_map = get_default_readiness_checks(app_settings, db=app_db)
 
     results: dict[str, str] = {}
     all_ready = True

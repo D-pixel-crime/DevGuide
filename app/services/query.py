@@ -11,8 +11,8 @@ from app.services.generation import (
     CANONICAL_ABSTENTION_ANSWER,
     AnswerContextBuilder,
     BuiltContext,
+    GeminiGenerationAdapter,
     InvalidGenerationResponseError,
-    OpenAIGenerationAdapter,
 )
 from app.services.retrieval import (
     RetrievalResult,
@@ -20,10 +20,6 @@ from app.services.retrieval import (
 )
 
 logger = get_logger("app.services.query")
-
-
-class QueryServiceError(Exception):
-    """Base exception for query service errors."""
 
 
 def is_citation_like_token(token_text: str) -> bool:
@@ -75,14 +71,14 @@ class QueryService:
     1. Query validation and retrieval via RetrievalService (embedding, vector search, distance <= 0.70 filtering).
     2. Relevance decision: if no chunks pass threshold, return fixed canonical abstention without calling LLM.
     3. Bounded context assembly adhering to MAX_CONTEXT_CHARS ceiling with deterministic [S1], [S2] source labels.
-    4. Grounded answer generation via OpenAIGenerationAdapter (OpenAI Responses API with gpt-6-luna).
+    4. Grounded answer generation via GeminiGenerationAdapter (Gemini Developer API with gemini-3.5-flash-lite).
     5. Structured response pairing generated answer with independent application-owned QuerySource metadata.
     """
 
     def __init__(
         self,
         retrieval_service: RetrievalService,
-        generation_adapter: OpenAIGenerationAdapter,
+        generation_adapter: GeminiGenerationAdapter,
         context_builder: Optional[AnswerContextBuilder] = None,
         settings: Optional[Settings] = None,
     ) -> None:
@@ -90,7 +86,7 @@ class QueryService:
 
         Args:
             retrieval_service: Configured RetrievalService instance.
-            generation_adapter: Configured OpenAIGenerationAdapter instance.
+            generation_adapter: Configured GeminiGenerationAdapter instance.
             context_builder: Optional AnswerContextBuilder instance.
             settings: Optional application settings.
         """
@@ -109,7 +105,7 @@ class QueryService:
         return self._retrieval_service
 
     @property
-    def generation_adapter(self) -> OpenAIGenerationAdapter:
+    def generation_adapter(self) -> GeminiGenerationAdapter:
         """Underlying generation adapter."""
         return self._generation_adapter
 
@@ -142,7 +138,7 @@ class QueryService:
             InvalidQueryError: If question is empty or top_k is out of range [1, MAX_TOP_K].
             EmbeddingError: If embedding generation fails.
             GenerationError: If answer generation fails.
-            ChromaError: If ChromaDB query fails.
+            DatabaseError: If PostgreSQL query fails.
         """
         # 1. Retrieve relevant chunks passing MAX_COSINE_DISTANCE heuristic
         retrieval_result: RetrievalResult = self._retrieval_service.retrieve(

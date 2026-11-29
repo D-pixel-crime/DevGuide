@@ -1,6 +1,15 @@
 """Data models and schemas."""
 
-from app.models.chunk import DocumentChunk, ExtractedDocument, ExtractedPage
+from app.models.chunk import (
+    ChunkRecord,
+    ChunkValidationError,
+    DocumentChunk,
+    ExtractedDocument,
+    ExtractedPage,
+    StoredChunkRecord,
+    VectorSearchResult,
+    format_chunk_id,
+)
 from app.models.document import Document
 from app.models.schemas import (
     DocumentDeleteResponse,
@@ -20,6 +29,11 @@ __all__ = [
     "ExtractedPage",
     "ExtractedDocument",
     "DocumentChunk",
+    "ChunkRecord",
+    "ChunkValidationError",
+    "VectorSearchResult",
+    "StoredChunkRecord",
+    "format_chunk_id",
     "DocumentResponse",
     "DocumentListResponse",
     "DocumentDeleteResponse",

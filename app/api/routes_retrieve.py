@@ -1,17 +1,24 @@
 """REST API route handler for semantic retrieval without generation (POST /api/v1/retrieve)."""
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, status
 
-from app.api.routes_documents import get_app_settings
+from app.api.routes_documents import get_app_db, get_app_settings
 from app.core.config import Settings
 from app.core.logging import get_logger
-from app.db.chroma import ChromaAdapter, ChromaError
+from app.db.postgres import (
+    DatabaseConfigurationError,
+    DatabaseConnectionError,
+    DatabaseStorageError,
+    PostgresDatabase,
+)
+from app.db.repository import DocumentRepository
+from app.models.chunk import ChunkValidationError
 from app.models.schemas import ErrorResponse, RetrieveRequest, RetrieveResponse
 from app.services.embedding import (
     EmbeddingAuthenticationError,
     EmbeddingError,
     EmbeddingProviderError,
-    OpenAIEmbeddingAdapter,
+    GeminiEmbeddingAdapter,
 )
 from app.services.retrieval import InvalidQueryError, RetrievalService
 
@@ -22,12 +29,13 @@ router = APIRouter(tags=["retrieval"])
 
 def get_retrieval_service(
     settings: Settings = Depends(get_app_settings),
+    db: PostgresDatabase = Depends(get_app_db),
 ) -> RetrievalService:
-    """Dependency provider for RetrievalService using application-scoped settings."""
-    chroma_adapter = ChromaAdapter(chroma_path=settings.CHROMA_PATH, settings=settings)
-    embedding_adapter = OpenAIEmbeddingAdapter(settings=settings)
+    """Dependency provider for RetrievalService using application-scoped pool and settings."""
+    repository = DocumentRepository(db=db, settings=settings)
+    embedding_adapter = GeminiEmbeddingAdapter(settings=settings)
     return RetrievalService(
-        chroma_adapter=chroma_adapter,
+        repository=repository,
         embedding_adapter=embedding_adapter,
         settings=settings,
     )
@@ -40,19 +48,15 @@ def get_retrieval_service(
     summary="Semantic retrieval of relevant chunks without generation",
     responses={
         400: {"model": ErrorResponse, "description": "Invalid question string or top_k out of bounds"},
-        500: {"model": ErrorResponse, "description": "Storage or ChromaDB failure during retrieval"},
-        503: {"model": ErrorResponse, "description": "Upstream OpenAI API failure during query embedding"},
+        500: {"model": ErrorResponse, "description": "PostgreSQL or embedding failure during retrieval"},
+        503: {"model": ErrorResponse, "description": "PostgreSQL database or upstream Gemini API unavailable"},
     },
 )
 def retrieve(
     request: RetrieveRequest,
     service: RetrievalService = Depends(get_retrieval_service),
 ) -> RetrieveResponse:
-    """Search for relevant document chunks using vector cosine distance without calling the generation model.
-
-    Evaluates nearest chunks against MAX_COSINE_DISTANCE (0.70) heuristic and returns
-    canonical chunk matches preserving raw distances. Does not assign source labels [S1], [S2].
-    """
+    """Search for relevant document chunks using pgvector cosine distance without calling generation."""
     try:
         result = service.retrieve(
             question=request.question,
@@ -64,12 +68,17 @@ def retrieve(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
         ) from exc
+    except (DatabaseConfigurationError, DatabaseConnectionError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="PostgreSQL database is unavailable",
+        ) from exc
     except (EmbeddingProviderError, EmbeddingAuthenticationError) as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=str(exc),
         ) from exc
-    except (EmbeddingError, ChromaError) as exc:
+    except (EmbeddingError, DatabaseStorageError, ChunkValidationError) as exc:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Storage or embedding service failure during retrieval",

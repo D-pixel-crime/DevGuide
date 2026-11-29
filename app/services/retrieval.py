@@ -5,8 +5,9 @@ from typing import Any, Optional, Union
 
 from app.core.config import Settings, get_settings
 from app.core.logging import get_logger
-from app.db.chroma import ChromaAdapter, VectorSearchResult
-from app.services.embedding import OpenAIEmbeddingAdapter
+from app.db.repository import DocumentRepository
+from app.models.chunk import VectorSearchResult
+from app.services.embedding import GeminiEmbeddingAdapter
 
 logger = get_logger("app.services.retrieval")
 
@@ -30,7 +31,7 @@ class RetrievedMatch:
         file_type: File extension ('pdf', 'md', 'txt').
         chunk_index: 0-based sequential chunk index within document.
         page_number: 1-based page number for PDF, None for Markdown/TXT.
-        distance: Raw geometric cosine distance returned by ChromaDB (0.0 to 2.0).
+        distance: Raw geometric cosine distance returned by pgvector (0.0 to 2.0).
             Smaller cosine distance indicates closer vectors in embedding space.
             It is not a calibrated confidence or probability score.
     """
@@ -67,31 +68,31 @@ class RetrievalService:
     """Semantic vector search service with relevance filtering and metadata mapping.
 
     Executes query embedding via the configured embedding model, performs nearest-neighbor
-    search in ChromaDB, applies MAX_COSINE_DISTANCE as an initial relevance heuristic,
-    and maps results to typed matches without assigning generation source labels.
+    search in PostgreSQL + pgvector, applies MAX_COSINE_DISTANCE as an initial relevance
+    heuristic, and maps results to typed matches without assigning generation source labels.
     """
 
     def __init__(
         self,
-        chroma_adapter: Union[ChromaAdapter, Any],
-        embedding_adapter: Union[OpenAIEmbeddingAdapter, Any],
+        repository: Union[DocumentRepository, Any],
+        embedding_adapter: Union[GeminiEmbeddingAdapter, Any],
         settings: Optional[Settings] = None,
     ) -> None:
         """Initialize retrieval service.
 
         Args:
-            chroma_adapter: ChromaDB adapter for vector queries.
+            repository: PostgreSQL repository for vector similarity queries.
             embedding_adapter: Embedding adapter for generating query vectors.
             settings: Optional application settings (defaults to get_settings()).
         """
-        self._chroma_adapter = chroma_adapter
+        self._repository = repository
         self._embedding_adapter = embedding_adapter
         self._settings = settings if settings is not None else get_settings()
 
     @property
-    def chroma_adapter(self) -> Any:
-        """Configured ChromaDB vector store adapter."""
-        return self._chroma_adapter
+    def repository(self) -> Any:
+        """Configured PostgreSQL repository."""
+        return self._repository
 
     @property
     def embedding_adapter(self) -> Any:
@@ -108,21 +109,7 @@ class RetrievalService:
         question: str,
         top_k: Optional[int] = None,
     ) -> RetrievalResult:
-        """Retrieve relevant document chunks for a question using cosine distance.
-
-        Args:
-            question: Non-empty query string (max 1000 characters).
-            top_k: Optional number of chunks to retrieve (1..MAX_TOP_K). Defaults to DEFAULT_TOP_K.
-
-        Returns:
-            RetrievalResult containing matches passing the MAX_COSINE_DISTANCE heuristic.
-
-        Raises:
-            TypeError: If question is not a string.
-            InvalidQueryError: If question is empty or top_k is out of range [1, MAX_TOP_K].
-            EmbeddingError: If embedding generation fails.
-            ChromaError: If ChromaDB query fails.
-        """
+        """Retrieve relevant document chunks for a question using cosine distance."""
         # 1. Validate question
         if not isinstance(question, str):
             raise TypeError(f"question must be a string, got {type(question).__name__}")
@@ -152,21 +139,18 @@ class RetrievalService:
         # 3. Embed query using the configured embedding adapter
         query_vector = self._embedding_adapter.embed_query(clean_question)
 
-        # 4. Query ChromaDB for nearest chunks
-        raw_results: list[VectorSearchResult] = self._chroma_adapter.query_nearest(
+        # 4. Query PostgreSQL pgvector for nearest chunks
+        max_distance = self._settings.MAX_COSINE_DISTANCE
+        raw_results: list[VectorSearchResult] = self._repository.search_similar_chunks(
             query_vector=query_vector,
             top_k=effective_top_k,
+            max_distance=max_distance,
         )
 
-        # 5. Apply MAX_COSINE_DISTANCE as an initial relevance-filtering heuristic.
+        # 5. Defensively enforce MAX_COSINE_DISTANCE threshold and ascending distance order.
         # Smaller cosine distance means closer vectors under the configured metric;
         # it is not a calibrated confidence or probability score.
-        # Chunks with distance > MAX_COSINE_DISTANCE are discarded.
-        # Raw distances are preserved without claiming empirical validation.
-        max_distance = self._settings.MAX_COSINE_DISTANCE
         relevant_results = [r for r in raw_results if r.distance <= max_distance]
-
-        # Sort strictly by distance ascending (closest vectors first)
         relevant_results.sort(key=lambda r: r.distance)
 
         # 6. Map to canonical RetrievedMatch domain records

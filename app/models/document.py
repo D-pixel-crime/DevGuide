@@ -1,11 +1,12 @@
 """Document metadata domain model."""
 
 from dataclasses import dataclass
+from typing import Optional
 
 
 @dataclass
 class Document:
-    """Document metadata model aligned exactly with SQLite documents table."""
+    """Document metadata model aligned with PostgreSQL documents table."""
 
     id: str
     filename: str
@@ -13,3 +14,4 @@ class Document:
     content_sha256: str
     chunk_count: int
     created_at: str
+    storage_path: Optional[str] = None

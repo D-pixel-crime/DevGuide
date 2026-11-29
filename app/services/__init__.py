@@ -1,12 +1,13 @@
 """Application service layer."""
 
 from app.services.embedding import (
+    EMBEDDING_DIMENSIONS,
     EmbeddingAuthenticationError,
     EmbeddingError,
     EmbeddingProviderError,
+    GeminiEmbeddingAdapter,
     InvalidEmbeddingResponseError,
     MissingApiKeyError,
-    OpenAIEmbeddingAdapter,
 )
 from app.services.generation import (
     CANONICAL_ABSTENTION_ANSWER,
@@ -14,22 +15,20 @@ from app.services.generation import (
     AnswerContextBuilder,
     BuiltContext,
     escape_xml,
+    GeminiGenerationAdapter,
     GenerationAuthenticationError,
     GenerationError,
     GenerationMissingApiKeyError,
     GenerationProviderError,
     GenerationResult,
     InvalidGenerationResponseError,
-    OpenAIGenerationAdapter,
     build_answer_context,
     extract_response_text,
     format_source_header,
 )
 from app.services.ingestion import (
-    ChromaDeletionError,
     ChunkingError,
     CorruptPDFError,
-    DeletionPartialConsistencyError,
     DocumentDeletionResult,
     EmptyExtractionError,
     EmptyFileError,
@@ -42,7 +41,6 @@ from app.services.ingestion import (
     IngestionStorageError,
     InvalidEncodingError,
     InvalidFilenameError,
-    PartialConsistencyError,
     TextExtractionError,
     UnsupportedFileTypeError,
     chunk_document,
@@ -54,7 +52,6 @@ from app.services.ingestion import (
 from app.services.query import (
     QueryResult,
     QueryService,
-    QueryServiceError,
 )
 from app.services.retrieval import (
     InvalidQueryError,
@@ -62,6 +59,17 @@ from app.services.retrieval import (
     RetrievalResult,
     RetrievalService,
     RetrievedMatch,
+)
+from app.services.storage import (
+    StorageConfigurationError,
+    StorageConnectionError,
+    StorageDeletionError,
+    StorageError,
+    StorageUploadError,
+    SupabaseStorageAdapter,
+    build_storage_path,
+    content_type_for_file_type,
+    sanitize_storage_filename,
 )
 
 __all__ = [
@@ -80,9 +88,6 @@ __all__ = [
     "EmptyExtractionError",
     "ChunkingError",
     "IngestionStorageError",
-    "PartialConsistencyError",
-    "ChromaDeletionError",
-    "DeletionPartialConsistencyError",
     "DocumentDeletionResult",
     "IngestionService",
     "validate_filename",
@@ -91,12 +96,13 @@ __all__ = [
     "chunk_text",
     "chunk_document",
     # Embedding
+    "EMBEDDING_DIMENSIONS",
     "EmbeddingError",
     "MissingApiKeyError",
     "EmbeddingAuthenticationError",
     "EmbeddingProviderError",
     "InvalidEmbeddingResponseError",
-    "OpenAIEmbeddingAdapter",
+    "GeminiEmbeddingAdapter",
     # Retrieval
     "RetrievalError",
     "InvalidQueryError",
@@ -113,15 +119,24 @@ __all__ = [
     "escape_xml",
     "extract_response_text",
     "GenerationResult",
-    "OpenAIGenerationAdapter",
+    "GeminiGenerationAdapter",
     "GenerationError",
     "GenerationMissingApiKeyError",
     "GenerationAuthenticationError",
     "GenerationProviderError",
     "InvalidGenerationResponseError",
     # Query Orchestration
-    "QueryServiceError",
     "QueryResult",
     "QueryService",
+    # Supabase Storage
+    "StorageError",
+    "StorageConfigurationError",
+    "StorageConnectionError",
+    "StorageUploadError",
+    "StorageDeletionError",
+    "SupabaseStorageAdapter",
+    "build_storage_path",
+    "content_type_for_file_type",
+    "sanitize_storage_filename",
 ]
 
