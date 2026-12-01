@@ -41,6 +41,14 @@ class StorageUploadError(StorageError):
     """Raised when uploading an object to Supabase Storage fails."""
 
 
+class StorageDownloadError(StorageError):
+    """Raised when downloading an object from Supabase Storage fails."""
+
+
+class StorageObjectNotFoundError(StorageDownloadError):
+    """Raised when the requested object does not exist in Supabase Storage."""
+
+
 class StorageDeletionError(StorageError):
     """Raised when deleting an object from Supabase Storage fails."""
 
@@ -248,6 +256,64 @@ class SupabaseStorageAdapter:
             ) from exc
 
         return validated_path
+
+    def download_bytes(self, storage_path: str) -> bytes:
+        """Download raw document bytes from the configured private Supabase Storage bucket."""
+        validated_path = _validate_storage_path(storage_path)
+        bucket_name = self.bucket
+        client: Client | Any = self._get_client()
+
+        logger.info(
+            "Downloading document object from Supabase Storage (bucket=%s, storage_path=%s, operation=download)",
+            bucket_name,
+            validated_path,
+        )
+
+        try:
+            data = client.storage.from_(bucket_name).download(validated_path)
+        except StorageConfigurationError:
+            raise
+        except (httpx.TimeoutException, TimeoutError, httpx.ConnectError, httpx.NetworkError, ConnectionError) as exc:
+            logger.error(
+                "Supabase Storage connection failure (bucket=%s, storage_path=%s, operation=download): %s",
+                bucket_name,
+                validated_path,
+                type(exc).__name__,
+            )
+            raise StorageConnectionError(
+                "Failed to connect to Supabase Storage during download"
+            ) from exc
+        except StorageException as exc:
+            status_code = getattr(exc, "status", None)
+            err_code = str(getattr(exc, "code", "") or "").lower()
+            logger.error(
+                "Supabase Storage download error (bucket=%s, storage_path=%s, operation=download, status=%s): %s",
+                bucket_name,
+                validated_path,
+                status_code,
+                type(exc).__name__,
+            )
+            if str(status_code) == "404" or "not_found" in err_code:
+                raise StorageObjectNotFoundError(
+                    "Stored document object was not found in Supabase Storage"
+                ) from exc
+            raise StorageDownloadError(
+                "Supabase Storage rejected document download"
+            ) from exc
+        except Exception as exc:
+            logger.error(
+                "Unexpected Supabase Storage download failure (bucket=%s, storage_path=%s, operation=download): %s",
+                bucket_name,
+                validated_path,
+                type(exc).__name__,
+            )
+            raise StorageDownloadError(
+                "Unexpected error during Supabase Storage download"
+            ) from exc
+
+        if not isinstance(data, (bytes, bytearray)) or len(data) == 0:
+            raise StorageDownloadError("Supabase Storage returned empty document bytes")
+        return bytes(data)
 
     def delete_object(self, storage_path: str) -> None:
         """Remove an object from the configured private Supabase Storage bucket."""

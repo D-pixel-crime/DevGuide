@@ -113,10 +113,6 @@ class ChunkingError(IngestionError, ValueError):
     """Raised when chunking parameters are invalid or chunking fails."""
 
 
-class IngestionStorageError(IngestionError):
-    """Raised when storage operations fail during document ingestion."""
-
-
 @dataclass(frozen=True)
 class DocumentDeletionResult:
     """Result of a document deletion operation in PostgreSQL."""
@@ -488,22 +484,53 @@ def chunk_document(
     return all_chunks
 
 
+def build_chunk_records_for_upload(
+    upload: ValidatedUpload,
+    document_id: str,
+    embedding_adapter: GeminiEmbeddingAdapter,
+    chunk_size: Optional[int] = None,
+    chunk_overlap: Optional[int] = None,
+) -> list[ChunkRecord]:
+    """Extract text, chunk deterministically, embed chunks, and construct ChunkRecord items."""
+    extracted_doc = extract_text(upload)
+
+    chunks = chunk_document(
+        extracted_doc,
+        chunk_size=chunk_size,
+        chunk_overlap=chunk_overlap,
+        document_id=document_id,
+    )
+    if not chunks:
+        raise EmptyExtractionError("Document produced 0 text chunks")
+
+    texts = [chunk.text for chunk in chunks]
+    embeddings = embedding_adapter.embed_texts(texts)
+
+    return [
+        ChunkRecord.from_document_chunk(
+            chunk=chunk,
+            embedding=emb,
+            filename=upload.filename,
+            file_type=upload.file_type,
+        )
+        for chunk, emb in zip(chunks, embeddings)
+    ]
+
+
 class IngestionService:
-    """Orchestration service for document ingestion, retrieval, and deletion.
+    """Orchestration service for asynchronous document enqueueing, metadata lookup, retry, and deletion.
 
     Coordinates document upload validation, duplicate short-circuiting, Supabase Storage
-    retention of original bytes, text extraction, deterministic chunking, vector embedding
-    generation, and transactional PostgreSQL persistence of metadata and pgvector chunks.
+    retention of original bytes, queued job creation in PostgreSQL, manual retries, and deletion.
+    Text extraction, chunking, embedding generation, and chunk persistence run exclusively in
+    the separate ingestion worker process.
     """
 
     def __init__(
         self,
         repository: Optional[DocumentRepository] = None,
-        embedding_adapter: Optional[GeminiEmbeddingAdapter] = None,
         storage_adapter: Optional[SupabaseStorageAdapter] = None,
         settings: Optional[Settings] = None,
-        chunk_size: Optional[int] = None,
-        chunk_overlap: Optional[int] = None,
     ) -> None:
         """Initialize IngestionService with optional injectable dependencies."""
         self._settings = settings if settings is not None else get_settings()
@@ -512,18 +539,11 @@ class IngestionService:
             if repository is not None
             else DocumentRepository(settings=self._settings)
         )
-        self._embedding_adapter = (
-            embedding_adapter
-            if embedding_adapter is not None
-            else GeminiEmbeddingAdapter(settings=self._settings)
-        )
         self._storage_adapter = (
             storage_adapter
             if storage_adapter is not None
             else SupabaseStorageAdapter(settings=self._settings)
         )
-        self._chunk_size = chunk_size
-        self._chunk_overlap = chunk_overlap
 
     @property
     def repository(self) -> DocumentRepository:
@@ -531,28 +551,9 @@ class IngestionService:
         return self._repository
 
     @property
-    def embedding_adapter(self) -> GeminiEmbeddingAdapter:
-        """Configured Gemini embedding adapter."""
-        return self._embedding_adapter
-
-    @property
     def storage_adapter(self) -> SupabaseStorageAdapter:
         """Configured Supabase Storage adapter."""
         return self._storage_adapter
-
-    @property
-    def chunk_size(self) -> int:
-        """Resolved character chunk size."""
-        if self._chunk_size is not None:
-            return self._chunk_size
-        return self._settings.CHUNK_SIZE
-
-    @property
-    def chunk_overlap(self) -> int:
-        """Resolved character chunk overlap."""
-        if self._chunk_overlap is not None:
-            return self._chunk_overlap
-        return self._settings.CHUNK_OVERLAP
 
     def _best_effort_delete_storage_object(
         self,
@@ -571,41 +572,37 @@ class IngestionService:
                 type(cleanup_exc).__name__,
             )
 
-    def ingest_document(
+    def enqueue_document(
         self,
         filename: str,
         content: bytes | bytearray,
     ) -> Document:
-        """Orchestrate end-to-end document ingestion.
+        """Validate, upload original bytes to Storage, and enqueue a durable document job.
 
         Pipeline:
         1. validate_upload: validates filename, size, file_type, content consistency, sha256.
         2. Duplicate check by SHA-256 against PostgreSQL; reject before uploading a second object.
         3. Generate document UUID and server-generated storage path '<document_uuid>/<safe_filename>'.
         4. Upload original bytes to private Supabase Storage bucket.
-        5. extract_text, chunk_document, and embed chunks.
-        6. Persist document metadata (with storage_path) and embedded chunks in one PostgreSQL transaction.
-        7. If any post-upload step or PostgreSQL write fails, attempt to remove the uploaded Storage object.
+        5. Insert queued document metadata row in PostgreSQL (chunk_count=0, attempt_count=0).
+        6. If PostgreSQL insertion fails (including unique constraint race), perform best-effort
+           cleanup of the newly uploaded Storage object.
         """
-        # 1. Validation
         upload = validate_upload(
             filename=filename,
             content=content,
             max_upload_mb=self._settings.MAX_UPLOAD_MB,
         )
 
-        # 2. Duplicate check by SHA-256 before creating a stored object or embedding
         existing_doc = self._repository.get_document_by_content_sha256(upload.content_sha256)
         if existing_doc is not None:
             raise DuplicateDocumentError(
                 f"Document with identical content SHA-256 hash already exists (ID: {existing_doc.id})"
             )
 
-        # 3. Generate document UUID and server-controlled storage path
         doc_id = str(uuid.uuid4())
         storage_path = build_storage_path(doc_id, upload.filename)
 
-        # 4. Upload original bytes to private Supabase Storage bucket
         self._storage_adapter.upload_bytes(
             storage_path=storage_path,
             content=upload.content,
@@ -613,59 +610,29 @@ class IngestionService:
         )
 
         try:
-            # 5. Extraction, chunking, and embedding
-            extracted_doc = extract_text(upload)
-
-            chunks = chunk_document(
-                extracted_doc,
-                chunk_size=self.chunk_size,
-                chunk_overlap=self.chunk_overlap,
-                document_id=doc_id,
-            )
-            if not chunks:
-                raise EmptyExtractionError("Document produced 0 text chunks")
-
-            texts = [chunk.text for chunk in chunks]
-            embeddings = self._embedding_adapter.embed_texts(texts)
-
-            # 6. Persist document and chunks atomically in PostgreSQL
-            chunk_records = [
-                ChunkRecord.from_document_chunk(
-                    chunk=chunk,
-                    embedding=emb,
-                    filename=upload.filename,
-                    file_type=upload.file_type,
-                )
-                for chunk, emb in zip(chunks, embeddings)
-            ]
-            return self._repository.create_document_with_chunks(
+            return self._repository.create_queued_document(
                 filename=upload.filename,
                 file_type=upload.file_type,
                 content_sha256=upload.content_sha256,
-                chunks=chunk_records,
                 document_id=doc_id,
                 storage_path=storage_path,
             )
         except Exception:
-            # 7. Compensation: remove uploaded Storage object on any failure after upload
             self._best_effort_delete_storage_object(
                 document_id=doc_id,
                 storage_path=storage_path,
             )
             raise
 
+    def retry_document(self, document_id: str) -> Document:
+        """Manually re-queue a failed document for ingestion processing."""
+        return self._repository.retry_document(document_id)
+
     def delete_document(self, document_id: str) -> DocumentDeletionResult:
         """Delete a document and its cascaded vector chunks, then remove its Storage object."""
-        if hasattr(self._repository, "delete_document_returning_details"):
-            canonical_id, chunks_removed, storage_path = (
-                self._repository.delete_document_returning_details(document_id)
-            )
-        else:
-            doc = self._repository.get_document(document_id)
-            storage_path = getattr(doc, "storage_path", None)
-            canonical_id, chunks_removed = (
-                self._repository.delete_document_returning_count(document_id)
-            )
+        canonical_id, chunks_removed, storage_path = (
+            self._repository.delete_document_returning_details(document_id)
+        )
 
         if storage_path:
             try:

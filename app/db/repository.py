@@ -22,7 +22,6 @@ from app.db.postgres import (
 from app.models.chunk import (
     ChunkRecord,
     ChunkValidationError,
-    StoredChunkRecord,
     VectorSearchResult,
     format_chunk_id,
 )
@@ -31,9 +30,40 @@ from app.models.document import Document
 logger = get_logger("app.db.repository")
 
 
-INSERT_DOCUMENT_SQL = """
-INSERT INTO documents (id, filename, file_type, content_sha256, storage_path, chunk_count, created_at)
-VALUES (%s, %s, %s, %s, %s, %s, %s);
+_DOCUMENT_COLUMNS = """
+    id::text AS id,
+    filename,
+    file_type,
+    content_sha256,
+    storage_path,
+    chunk_count,
+    ingestion_status,
+    attempt_count,
+    next_attempt_at,
+    lease_until,
+    claim_token,
+    processing_started_at,
+    failure_reason,
+    created_at,
+    updated_at
+""".strip()
+
+INSERT_QUEUED_DOCUMENT_SQL = f"""
+INSERT INTO documents (
+    id,
+    filename,
+    file_type,
+    content_sha256,
+    storage_path,
+    chunk_count,
+    ingestion_status,
+    attempt_count,
+    next_attempt_at,
+    created_at,
+    updated_at
+)
+VALUES (%s, %s, %s, %s, %s, 0, 'queued', 0, %s, %s, %s)
+RETURNING {_DOCUMENT_COLUMNS};
 """.strip()
 
 INSERT_CHUNK_SQL = """
@@ -41,26 +71,33 @@ INSERT INTO document_chunks (id, document_id, chunk_index, chunk_text, page_numb
 VALUES (%s, %s, %s, %s, %s, %s);
 """.strip()
 
-LIST_DOCUMENTS_SQL = """
-SELECT id::text AS id, filename, file_type, content_sha256, storage_path, chunk_count, created_at
+DELETE_CHUNKS_BY_DOCUMENT_SQL = """
+DELETE FROM document_chunks WHERE document_id = %s;
+""".strip()
+
+LIST_DOCUMENTS_SQL = f"""
+SELECT {_DOCUMENT_COLUMNS}
 FROM documents
 ORDER BY created_at DESC, id ASC;
 """.strip()
 
-GET_DOCUMENT_SQL = """
-SELECT id::text AS id, filename, file_type, content_sha256, storage_path, chunk_count, created_at
+GET_DOCUMENT_SQL = f"""
+SELECT {_DOCUMENT_COLUMNS}
 FROM documents
 WHERE id = %s;
 """.strip()
 
-GET_DOCUMENT_BY_SHA256_SQL = """
-SELECT id::text AS id, filename, file_type, content_sha256, storage_path, chunk_count, created_at
+GET_DOCUMENT_FOR_UPDATE_SQL = """
+SELECT id::text AS id, ingestion_status, claim_token
 FROM documents
-WHERE content_sha256 = %s;
+WHERE id = %s
+FOR UPDATE;
 """.strip()
 
-EXISTS_BY_SHA256_SQL = """
-SELECT 1 FROM documents WHERE content_sha256 = %s LIMIT 1;
+GET_DOCUMENT_BY_SHA256_SQL = f"""
+SELECT {_DOCUMENT_COLUMNS}
+FROM documents
+WHERE content_sha256 = %s;
 """.strip()
 
 COUNT_CHUNKS_BY_DOCUMENT_SQL = """
@@ -71,86 +108,222 @@ DELETE_DOCUMENT_SQL = """
 DELETE FROM documents WHERE id = %s RETURNING id::text AS id, storage_path;
 """.strip()
 
-GET_CHUNKS_BY_DOCUMENT_SQL = """
-SELECT
-    c.id,
-    c.document_id::text AS document_id,
-    c.chunk_index,
-    c.chunk_text,
-    d.filename,
-    d.file_type,
-    c.page_number
-FROM document_chunks c
-JOIN documents d ON d.id = c.document_id
-WHERE c.document_id = %s
-ORDER BY c.chunk_index ASC;
+RETRY_DOCUMENT_SQL = f"""
+UPDATE documents
+SET
+    ingestion_status = 'queued',
+    attempt_count = 0,
+    next_attempt_at = NOW(),
+    lease_until = NULL,
+    claim_token = NULL,
+    processing_started_at = NULL,
+    failure_reason = NULL,
+    chunk_count = 0,
+    updated_at = NOW()
+WHERE id = %s
+  AND ingestion_status = 'failed'
+RETURNING {_DOCUMENT_COLUMNS};
 """.strip()
 
-GET_CHUNKS_WITH_EMBEDDINGS_BY_DOCUMENT_SQL = """
-SELECT
-    c.id,
-    c.document_id::text AS document_id,
-    c.chunk_index,
-    c.chunk_text,
+FAIL_EXPIRED_EXHAUSTED_JOBS_SQL = """
+UPDATE documents
+SET
+    ingestion_status = 'failed',
+    failure_reason = COALESCE(NULLIF(failure_reason, ''), 'Processing lease expired after maximum retry attempts'),
+    claim_token = NULL,
+    lease_until = NULL,
+    next_attempt_at = NULL,
+    processing_started_at = NULL,
+    updated_at = NOW()
+WHERE ingestion_status = 'processing'
+  AND lease_until IS NOT NULL
+  AND lease_until <= NOW()
+  AND attempt_count >= %s;
+""".strip()
+
+CLAIM_INGESTION_JOBS_SQL = f"""
+WITH candidates AS (
+    SELECT id
+    FROM documents
+    WHERE (
+        (
+            ingestion_status = 'queued'
+            AND (next_attempt_at IS NULL OR next_attempt_at <= NOW())
+        )
+        OR (
+            ingestion_status = 'processing'
+            AND lease_until IS NOT NULL
+            AND lease_until <= NOW()
+        )
+    )
+      AND attempt_count < %s
+    ORDER BY
+        CASE WHEN ingestion_status = 'processing' THEN 0 ELSE 1 END ASC,
+        COALESCE(next_attempt_at, created_at) ASC,
+        created_at ASC
+    LIMIT %s
+    FOR UPDATE SKIP LOCKED
+)
+UPDATE documents AS d
+SET
+    ingestion_status = 'processing',
+    attempt_count = d.attempt_count + 1,
+    claim_token = gen_random_uuid()::text,
+    lease_until = NOW() + (%s * INTERVAL '1 second'),
+    processing_started_at = NOW(),
+    next_attempt_at = NULL,
+    updated_at = NOW()
+FROM candidates
+WHERE d.id = candidates.id
+RETURNING
+    d.id::text AS id,
     d.filename,
     d.file_type,
-    c.page_number,
-    c.embedding
-FROM document_chunks c
-JOIN documents d ON d.id = c.document_id
-WHERE c.document_id = %s
-ORDER BY c.chunk_index ASC;
+    d.content_sha256,
+    d.storage_path,
+    d.chunk_count,
+    d.ingestion_status,
+    d.attempt_count,
+    d.next_attempt_at,
+    d.lease_until,
+    d.claim_token,
+    d.processing_started_at,
+    d.failure_reason,
+    d.created_at,
+    d.updated_at;
+""".strip()
+
+RENEW_DOCUMENT_LEASE_SQL = """
+UPDATE documents
+SET
+    lease_until = NOW() + (%s * INTERVAL '1 second'),
+    updated_at = NOW()
+WHERE id = %s
+  AND ingestion_status = 'processing'
+  AND claim_token = %s
+RETURNING id::text AS id;
+""".strip()
+
+RELEASE_CLAIMED_JOB_SQL = """
+UPDATE documents
+SET
+    ingestion_status = 'queued',
+    attempt_count = GREATEST(0, attempt_count - 1),
+    next_attempt_at = NOW(),
+    lease_until = NULL,
+    claim_token = NULL,
+    processing_started_at = NULL,
+    updated_at = NOW()
+WHERE id = %s
+  AND ingestion_status = 'processing'
+  AND claim_token = %s
+RETURNING id::text AS id;
+""".strip()
+
+COMPLETE_DOCUMENT_INGESTION_SQL = f"""
+UPDATE documents
+SET
+    chunk_count = %s,
+    ingestion_status = 'ready',
+    claim_token = NULL,
+    lease_until = NULL,
+    next_attempt_at = NULL,
+    processing_started_at = NULL,
+    failure_reason = NULL,
+    updated_at = NOW()
+WHERE id = %s
+  AND ingestion_status = 'processing'
+  AND claim_token = %s
+RETURNING {_DOCUMENT_COLUMNS};
+""".strip()
+
+SCHEDULE_DOCUMENT_RETRY_SQL = f"""
+UPDATE documents
+SET
+    ingestion_status = 'queued',
+    next_attempt_at = NOW() + (%s * INTERVAL '1 second'),
+    lease_until = NULL,
+    claim_token = NULL,
+    processing_started_at = NULL,
+    failure_reason = %s,
+    updated_at = NOW()
+WHERE id = %s
+  AND ingestion_status = 'processing'
+  AND claim_token = %s
+RETURNING {_DOCUMENT_COLUMNS};
+""".strip()
+
+MARK_DOCUMENT_FAILED_SQL = f"""
+UPDATE documents
+SET
+    ingestion_status = 'failed',
+    next_attempt_at = NULL,
+    lease_until = NULL,
+    claim_token = NULL,
+    processing_started_at = NULL,
+    failure_reason = %s,
+    updated_at = NOW()
+WHERE id = %s
+  AND ingestion_status = 'processing'
+  AND claim_token = %s
+RETURNING {_DOCUMENT_COLUMNS};
 """.strip()
 
 SEARCH_SIMILAR_CHUNKS_SQL = """
 SELECT
     c.id,
-    c.document_id::text AS document_id,
+    c.document_id,
     c.chunk_index,
     c.chunk_text,
-    d.filename,
-    d.file_type,
+    c.filename,
+    c.file_type,
     c.page_number,
     c.distance
 FROM (
     SELECT
-        id,
-        document_id,
-        chunk_index,
-        chunk_text,
-        page_number,
-        (embedding <=> %s) AS distance
-    FROM document_chunks
-    ORDER BY embedding <=> %s
+        dc.id,
+        dc.document_id::text AS document_id,
+        dc.chunk_index,
+        dc.chunk_text,
+        d.filename,
+        d.file_type,
+        dc.page_number,
+        (dc.embedding <=> %s) AS distance
+    FROM document_chunks dc
+    JOIN documents d ON d.id = dc.document_id
+    WHERE d.ingestion_status = 'ready'
+    ORDER BY dc.embedding <=> %s
     LIMIT %s
 ) c
-JOIN documents d ON d.id = c.document_id
 ORDER BY c.distance ASC;
 """.strip()
 
 SEARCH_SIMILAR_CHUNKS_FILTERED_SQL = """
 SELECT
     c.id,
-    c.document_id::text AS document_id,
+    c.document_id,
     c.chunk_index,
     c.chunk_text,
-    d.filename,
-    d.file_type,
+    c.filename,
+    c.file_type,
     c.page_number,
     c.distance
 FROM (
     SELECT
-        id,
-        document_id,
-        chunk_index,
-        chunk_text,
-        page_number,
-        (embedding <=> %s) AS distance
-    FROM document_chunks
-    ORDER BY embedding <=> %s
+        dc.id,
+        dc.document_id::text AS document_id,
+        dc.chunk_index,
+        dc.chunk_text,
+        d.filename,
+        d.file_type,
+        dc.page_number,
+        (dc.embedding <=> %s) AS distance
+    FROM document_chunks dc
+    JOIN documents d ON d.id = dc.document_id
+    WHERE d.ingestion_status = 'ready'
+    ORDER BY dc.embedding <=> %s
     LIMIT %s
 ) c
-JOIN documents d ON d.id = c.document_id
 WHERE c.distance <= %s
 ORDER BY c.distance ASC;
 """.strip()
@@ -166,6 +339,14 @@ class DocumentNotFoundError(DocumentRepositoryError):
 
 class DuplicateDocumentError(DocumentRepositoryError):
     """Raised when a document with duplicate content_sha256 is inserted."""
+
+
+class DocumentStateConflictError(DocumentRepositoryError):
+    """Raised when a document state transition is invalid for its current status."""
+
+
+class StaleClaimError(DocumentRepositoryError):
+    """Raised when a worker claim_token is stale, missing, or no longer processing."""
 
 
 def _validate_uuid(val: str | uuid.UUID) -> str:
@@ -189,16 +370,34 @@ def _format_created_at(value: Any) -> str:
     return str(value)
 
 
+def _format_optional_timestamp(value: Any) -> Optional[str]:
+    """Normalize optional PostgreSQL TIMESTAMPTZ or ISO string to UTC ISO string."""
+    if value is None:
+        return None
+    return _format_created_at(value)
+
+
 def _row_to_document(row: dict[str, Any]) -> Document:
     """Map a PostgreSQL row dict to a Document domain model."""
+    status = str(row.get("ingestion_status") or "ready")
+    raw_chunk_count = int(row["chunk_count"])
+    effective_chunk_count = 0 if status in ("queued", "processing") else raw_chunk_count
     return Document(
         id=str(row["id"]),
         filename=row["filename"],
         file_type=row["file_type"],
         content_sha256=row["content_sha256"],
-        chunk_count=int(row["chunk_count"]),
+        chunk_count=effective_chunk_count,
         created_at=_format_created_at(row["created_at"]),
         storage_path=row.get("storage_path"),
+        ingestion_status=status,
+        attempt_count=int(row.get("attempt_count") or 0),
+        next_attempt_at=_format_optional_timestamp(row.get("next_attempt_at")),
+        lease_until=_format_optional_timestamp(row.get("lease_until")),
+        claim_token=row.get("claim_token"),
+        processing_started_at=_format_optional_timestamp(row.get("processing_started_at")),
+        failure_reason=row.get("failure_reason"),
+        updated_at=_format_optional_timestamp(row.get("updated_at")),
     )
 
 
@@ -323,37 +522,34 @@ class DocumentRepository:
         """Underlying PostgreSQL database pool manager."""
         return self._db
 
-    def create_document(
+    def create_queued_document(
         self,
         filename: str,
         file_type: str,
         content_sha256: str,
-        chunk_count: int,
         document_id: str | uuid.UUID | None = None,
         storage_path: Optional[str] = None,
     ) -> Document:
-        """Create and store a new document metadata record in PostgreSQL."""
-        if chunk_count < 0:
-            raise ValueError(f"chunk_count must be non-negative, got {chunk_count}")
-
+        """Create a durable queued document record for asynchronous worker processing."""
         final_id = str(uuid.uuid4()) if document_id is None else _validate_uuid(document_id)
-        created_at_dt = datetime.now(timezone.utc)
-        created_at_str = created_at_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        now_dt = datetime.now(timezone.utc)
+        now_str = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
         try:
             with self._db.transaction() as conn:
-                conn.execute(
-                    INSERT_DOCUMENT_SQL,
+                row = conn.execute(
+                    INSERT_QUEUED_DOCUMENT_SQL,
                     (
                         final_id,
                         filename,
                         file_type,
                         content_sha256,
                         storage_path,
-                        chunk_count,
-                        created_at_dt,
+                        now_dt,
+                        now_dt,
+                        now_dt,
                     ),
-                )
+                ).fetchone()
         except psycopg.errors.UniqueViolation as exc:
             if _is_content_sha256_unique_violation(exc):
                 raise DuplicateDocumentError(
@@ -364,73 +560,24 @@ class DocumentRepository:
         except (DatabaseConfigurationError, DatabaseConnectionError, DatabaseStorageError):
             raise
         except psycopg.Error as exc:
-            logger.error("Failed to create document: %s", type(exc).__name__)
-            raise DatabaseStorageError("Failed to persist document metadata") from exc
+            logger.error("Failed to create queued document: %s", type(exc).__name__)
+            raise DatabaseStorageError("Failed to persist queued document metadata") from exc
+
+        if row is not None:
+            return _row_to_document(row)
 
         return Document(
             id=final_id,
             filename=filename,
             file_type=file_type,
             content_sha256=content_sha256,
-            chunk_count=chunk_count,
-            created_at=created_at_str,
+            chunk_count=0,
+            created_at=now_str,
             storage_path=storage_path,
-        )
-
-    def create_document_with_chunks(
-        self,
-        filename: str,
-        file_type: str,
-        content_sha256: str,
-        chunks: Sequence[ChunkRecord],
-        document_id: str | uuid.UUID | None = None,
-        storage_path: Optional[str] = None,
-    ) -> Document:
-        """Insert a document and all of its embedded chunks atomically in one transaction."""
-        final_id = str(uuid.uuid4()) if document_id is None else _validate_uuid(document_id)
-        chunk_rows = _validate_chunk_records(chunks, expected_document_id=final_id)
-        chunk_count = len(chunk_rows)
-        created_at_dt = datetime.now(timezone.utc)
-        created_at_str = created_at_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-
-        try:
-            with self._db.transaction() as conn:
-                conn.execute(
-                    INSERT_DOCUMENT_SQL,
-                    (
-                        final_id,
-                        filename,
-                        file_type,
-                        content_sha256,
-                        storage_path,
-                        chunk_count,
-                        created_at_dt,
-                    ),
-                )
-                if chunk_rows:
-                    with conn.cursor() as cur:
-                        cur.executemany(INSERT_CHUNK_SQL, chunk_rows)
-        except psycopg.errors.UniqueViolation as exc:
-            if _is_content_sha256_unique_violation(exc):
-                raise DuplicateDocumentError(
-                    f"Document with content_sha256 '{content_sha256}' already exists"
-                ) from exc
-            logger.error("PostgreSQL unique constraint violation: %s", type(exc).__name__)
-            raise DatabaseStorageError("PostgreSQL constraint violation") from exc
-        except (DatabaseConfigurationError, DatabaseConnectionError, DatabaseStorageError):
-            raise
-        except psycopg.Error as exc:
-            logger.error("Failed to persist document and chunks: %s", type(exc).__name__)
-            raise DatabaseStorageError("Failed to persist document and chunks") from exc
-
-        return Document(
-            id=final_id,
-            filename=filename,
-            file_type=file_type,
-            content_sha256=content_sha256,
-            chunk_count=chunk_count,
-            created_at=created_at_str,
-            storage_path=storage_path,
+            ingestion_status="queued",
+            attempt_count=0,
+            next_attempt_at=now_str,
+            updated_at=now_str,
         )
 
     def list_documents(self) -> list[Document]:
@@ -476,36 +623,6 @@ class DocumentRepository:
             return None
         return _row_to_document(row)
 
-    def exists_by_content_sha256(self, content_sha256: str) -> bool:
-        """Check if a document exists by its content SHA-256 without fetching columns."""
-        try:
-            with self._db.connection() as conn:
-                row = conn.execute(EXISTS_BY_SHA256_SQL, (content_sha256,)).fetchone()
-                return row is not None
-        except DatabaseError:
-            raise
-        except psycopg.Error as exc:
-            logger.error("Failed to check document existence by SHA-256: %s", type(exc).__name__)
-            raise DatabaseStorageError("Failed to check duplicate document") from exc
-
-    def delete_document(self, document_id: str | uuid.UUID) -> bool:
-        """Delete a document by UUID (cascading to document_chunks). Returns True on success."""
-        self.delete_document_returning_count(document_id)
-        return True
-
-    def delete_document_returning_count(self, document_id: str | uuid.UUID) -> tuple[str, int]:
-        """Delete a document and its cascaded chunks in one transaction.
-
-        Returns:
-            Tuple of (canonical_document_id, chunks_removed).
-
-        Raises:
-            ValueError: If document_id is not a valid UUID.
-            DocumentNotFoundError: If document does not exist.
-        """
-        canonical_id, chunks_removed, _ = self.delete_document_returning_details(document_id)
-        return canonical_id, chunks_removed
-
     def delete_document_returning_details(
         self, document_id: str | uuid.UUID
     ) -> tuple[str, int, Optional[str]]:
@@ -537,50 +654,205 @@ class DocumentRepository:
         storage_path = str(raw_storage_path) if raw_storage_path is not None else None
         return str(deleted_row["id"]), chunks_removed, storage_path
 
-    def get_chunks_by_document(
-        self,
-        document_id: str | uuid.UUID,
-        include_embeddings: bool = False,
-    ) -> list[StoredChunkRecord]:
-        """Retrieve all stored chunk records for a given document UUID ordered by chunk_index."""
+    def retry_document(self, document_id: str | uuid.UUID) -> Document:
+        """Transition a failed document back to queued for manual retry."""
         doc_id = _validate_uuid(document_id)
-        sql = (
-            GET_CHUNKS_WITH_EMBEDDINGS_BY_DOCUMENT_SQL
-            if include_embeddings
-            else GET_CHUNKS_BY_DOCUMENT_SQL
-        )
         try:
-            with self._db.connection() as conn:
-                rows = conn.execute(sql, (doc_id,)).fetchall()
+            with self._db.transaction() as conn:
+                existing = conn.execute(GET_DOCUMENT_FOR_UPDATE_SQL, (doc_id,)).fetchone()
+                if existing is None:
+                    raise DocumentNotFoundError(f"Document with id '{doc_id}' not found")
+
+                current_status = str(existing["ingestion_status"])
+                if current_status != "failed":
+                    raise DocumentStateConflictError(
+                        f"Document '{doc_id}' is in '{current_status}' state; only 'failed' documents can be retried"
+                    )
+
+                updated = conn.execute(RETRY_DOCUMENT_SQL, (doc_id,)).fetchone()
+        except (DocumentNotFoundError, DocumentStateConflictError, DatabaseError):
+            raise
+        except psycopg.Error as exc:
+            logger.error("Failed to retry document: %s", type(exc).__name__)
+            raise DatabaseStorageError("Failed to schedule document retry") from exc
+
+        if updated is None:
+            raise DocumentStateConflictError(
+                f"Document '{doc_id}' could not be transitioned to queued"
+            )
+        return _row_to_document(updated)
+
+    def fail_expired_exhausted_jobs(self, max_attempts: int) -> int:
+        """Mark expired processing jobs as failed when attempt_count has reached max_attempts."""
+        if max_attempts < 1:
+            raise ValueError(f"max_attempts must be >= 1, got {max_attempts}")
+        try:
+            with self._db.transaction() as conn:
+                cur = conn.execute(FAIL_EXPIRED_EXHAUSTED_JOBS_SQL, (max_attempts,))
+                return int(cur.rowcount or 0)
         except DatabaseError:
             raise
         except psycopg.Error as exc:
-            logger.error("Failed to retrieve document chunks: %s", type(exc).__name__)
-            raise DatabaseStorageError("Failed to retrieve document chunks") from exc
+            logger.error("Failed to mark expired exhausted jobs: %s", type(exc).__name__)
+            raise DatabaseStorageError("Failed to expire exhausted jobs") from exc
 
-        records: list[StoredChunkRecord] = []
-        for row in rows:
-            emb_val: Optional[list[float]] = None
-            if include_embeddings and row.get("embedding") is not None:
-                raw_emb = row["embedding"]
-                emb_val = (
-                    raw_emb.to_list()
-                    if hasattr(raw_emb, "to_list")
-                    else [float(x) for x in raw_emb]
-                )
-            records.append(
-                StoredChunkRecord(
-                    id=str(row["id"]),
-                    document_id=str(row["document_id"]),
-                    chunk_index=int(row["chunk_index"]),
-                    text=row["chunk_text"],
-                    filename=row["filename"],
-                    file_type=row["file_type"],
-                    page_number=row.get("page_number"),
-                    embedding=emb_val,
-                )
-            )
-        return records
+    def claim_ingestion_jobs(
+        self,
+        limit: int,
+        lease_duration_seconds: int,
+        max_attempts: int,
+    ) -> list[Document]:
+        """Atomically claim due queued jobs and expired processing leases up to limit."""
+        if limit <= 0:
+            return []
+        if lease_duration_seconds <= 0:
+            raise ValueError(f"lease_duration_seconds must be positive, got {lease_duration_seconds}")
+        if max_attempts < 1:
+            raise ValueError(f"max_attempts must be >= 1, got {max_attempts}")
+
+        try:
+            with self._db.transaction() as conn:
+                rows = conn.execute(
+                    CLAIM_INGESTION_JOBS_SQL,
+                    (max_attempts, limit, lease_duration_seconds),
+                ).fetchall()
+                return [_row_to_document(row) for row in rows]
+        except DatabaseError:
+            raise
+        except psycopg.Error as exc:
+            logger.error("Failed to claim ingestion jobs: %s", type(exc).__name__)
+            raise DatabaseStorageError("Failed to claim ingestion jobs") from exc
+
+    def renew_document_lease(
+        self,
+        document_id: str | uuid.UUID,
+        claim_token: str,
+        lease_duration_seconds: int,
+    ) -> bool:
+        """Extend lease_until if the document is still processing under claim_token."""
+        doc_id = _validate_uuid(document_id)
+        if not claim_token or not isinstance(claim_token, str):
+            raise ValueError("claim_token must be a non-empty string")
+        if lease_duration_seconds <= 0:
+            raise ValueError(f"lease_duration_seconds must be positive, got {lease_duration_seconds}")
+
+        try:
+            with self._db.transaction() as conn:
+                row = conn.execute(
+                    RENEW_DOCUMENT_LEASE_SQL,
+                    (lease_duration_seconds, doc_id, claim_token),
+                ).fetchone()
+                return row is not None
+        except DatabaseError:
+            raise
+        except psycopg.Error as exc:
+            logger.error("Failed to renew document lease: %s", type(exc).__name__)
+            raise DatabaseStorageError("Failed to renew document lease") from exc
+
+    def release_claimed_job(
+        self,
+        document_id: str | uuid.UUID,
+        claim_token: str,
+    ) -> bool:
+        """Release an unstarted claimed job back to queued during graceful worker shutdown."""
+        doc_id = _validate_uuid(document_id)
+        if not claim_token or not isinstance(claim_token, str):
+            raise ValueError("claim_token must be a non-empty string")
+
+        try:
+            with self._db.transaction() as conn:
+                row = conn.execute(
+                    RELEASE_CLAIMED_JOB_SQL,
+                    (doc_id, claim_token),
+                ).fetchone()
+                return row is not None
+        except DatabaseError:
+            raise
+        except psycopg.Error as exc:
+            logger.error("Failed to release claimed job: %s", type(exc).__name__)
+            raise DatabaseStorageError("Failed to release claimed job") from exc
+
+    def complete_document_ingestion(
+        self,
+        document_id: str | uuid.UUID,
+        claim_token: str,
+        chunks: Sequence[ChunkRecord],
+    ) -> Document:
+        """Atomically persist chunks and mark document ready if claim_token still matches."""
+        doc_id = _validate_uuid(document_id)
+        if not claim_token or not isinstance(claim_token, str):
+            raise ValueError("claim_token must be a non-empty string")
+
+        chunk_rows = _validate_chunk_records(chunks, expected_document_id=doc_id)
+        chunk_count = len(chunk_rows)
+
+        try:
+            with self._db.transaction() as conn:
+                current = conn.execute(GET_DOCUMENT_FOR_UPDATE_SQL, (doc_id,)).fetchone()
+                if current is None:
+                    raise StaleClaimError(f"Document '{doc_id}' no longer exists")
+                if current.get("ingestion_status") != "processing":
+                    raise StaleClaimError(
+                        f"Document '{doc_id}' is in state '{current.get('ingestion_status')}', expected 'processing'"
+                    )
+                if current.get("claim_token") != claim_token:
+                    raise StaleClaimError(f"Document '{doc_id}' claim_token no longer matches")
+
+                conn.execute(DELETE_CHUNKS_BY_DOCUMENT_SQL, (doc_id,))
+                if chunk_rows:
+                    with conn.cursor() as cur:
+                        cur.executemany(INSERT_CHUNK_SQL, chunk_rows)
+
+                updated = conn.execute(
+                    COMPLETE_DOCUMENT_INGESTION_SQL,
+                    (chunk_count, doc_id, claim_token),
+                ).fetchone()
+                if updated is None:
+                    raise StaleClaimError(
+                        f"Document '{doc_id}' claim was lost before completion"
+                    )
+                return _row_to_document(updated)
+        except (StaleClaimError, DatabaseError):
+            raise
+        except psycopg.Error as exc:
+            logger.error("Failed to commit document ingestion: %s", type(exc).__name__)
+            raise DatabaseStorageError("Failed to persist document chunks and status") from exc
+
+    def record_document_failure(
+        self,
+        document_id: str | uuid.UUID,
+        claim_token: str,
+        failure_reason: str,
+        retry_delay_seconds: Optional[float] = None,
+    ) -> Optional[Document]:
+        """Record a sanitized failure and either reschedule retry or mark permanently failed.
+
+        Returns the updated Document, or None if the document was deleted or claim_token is stale.
+        """
+        doc_id = _validate_uuid(document_id)
+        if not claim_token or not isinstance(claim_token, str):
+            raise ValueError("claim_token must be a non-empty string")
+        if retry_delay_seconds is not None and retry_delay_seconds < 0:
+            raise ValueError(f"retry_delay_seconds must be non-negative, got {retry_delay_seconds}")
+
+        try:
+            with self._db.transaction() as conn:
+                if retry_delay_seconds is not None:
+                    row = conn.execute(
+                        SCHEDULE_DOCUMENT_RETRY_SQL,
+                        (float(retry_delay_seconds), failure_reason, doc_id, claim_token),
+                    ).fetchone()
+                else:
+                    row = conn.execute(
+                        MARK_DOCUMENT_FAILED_SQL,
+                        (failure_reason, doc_id, claim_token),
+                    ).fetchone()
+                return _row_to_document(row) if row is not None else None
+        except DatabaseError:
+            raise
+        except psycopg.Error as exc:
+            logger.error("Failed to record document failure: %s", type(exc).__name__)
+            raise DatabaseStorageError("Failed to record document failure") from exc
 
     def search_similar_chunks(
         self,

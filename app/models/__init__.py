@@ -6,11 +6,10 @@ from app.models.chunk import (
     DocumentChunk,
     ExtractedDocument,
     ExtractedPage,
-    StoredChunkRecord,
     VectorSearchResult,
     format_chunk_id,
 )
-from app.models.document import Document
+from app.models.document import VALID_INGESTION_STATUSES, Document, IngestionStatus
 from app.models.schemas import (
     DocumentDeleteResponse,
     DocumentListResponse,
@@ -25,6 +24,8 @@ from app.models.upload import ValidatedUpload
 
 __all__ = [
     "Document",
+    "IngestionStatus",
+    "VALID_INGESTION_STATUSES",
     "ValidatedUpload",
     "ExtractedPage",
     "ExtractedDocument",
@@ -32,7 +33,6 @@ __all__ = [
     "ChunkRecord",
     "ChunkValidationError",
     "VectorSearchResult",
-    "StoredChunkRecord",
     "format_chunk_id",
     "DocumentResponse",
     "DocumentListResponse",

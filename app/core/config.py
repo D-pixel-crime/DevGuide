@@ -35,6 +35,24 @@ class Settings(BaseSettings):
     MAX_UPLOAD_MB: int = Field(default=10, gt=0)
     MAX_CONTEXT_CHARS: int = Field(default=12000, gt=0)
 
+    # Asynchronous ingestion worker settings
+    WORKER_CONCURRENCY: int = Field(default=2, ge=1)
+    WORKER_CHANNEL_CAPACITY: int = Field(default=4, ge=1)
+    WORKER_POLL_INTERVAL_SECONDS: float = Field(default=2.0, gt=0.0)
+    WORKER_LEASE_DURATION_SECONDS: int = Field(default=120, ge=5)
+    WORKER_LEASE_RENEWAL_INTERVAL_SECONDS: Optional[float] = Field(default=None, gt=0.0)
+    WORKER_MAX_ATTEMPTS: int = Field(default=3, ge=1)
+    WORKER_RETRY_BASE_DELAY_SECONDS: float = Field(default=5.0, gt=0.0)
+    WORKER_RETRY_MAX_DELAY_SECONDS: float = Field(default=60.0, gt=0.0)
+    WORKER_SHUTDOWN_TIMEOUT_SECONDS: float = Field(default=30.0, gt=0.0)
+
+    @property
+    def effective_lease_renewal_interval_seconds(self) -> float:
+        """Resolved interval for periodic lease renewal during long-running jobs."""
+        if self.WORKER_LEASE_RENEWAL_INTERVAL_SECONDS is not None:
+            return self.WORKER_LEASE_RENEWAL_INTERVAL_SECONDS
+        return min(30.0, max(0.5, self.WORKER_LEASE_DURATION_SECONDS / 4.0))
+
     @field_validator("APP_HOST")
     @classmethod
     def validate_app_host(cls, v: str) -> str:
@@ -70,6 +88,17 @@ class Settings(BaseSettings):
         if self.DEFAULT_TOP_K > self.MAX_TOP_K:
             raise ValueError(
                 f"DEFAULT_TOP_K ({self.DEFAULT_TOP_K}) must be between 1 and MAX_TOP_K ({self.MAX_TOP_K})"
+            )
+        if (
+            self.WORKER_LEASE_RENEWAL_INTERVAL_SECONDS is not None
+            and self.WORKER_LEASE_RENEWAL_INTERVAL_SECONDS >= self.WORKER_LEASE_DURATION_SECONDS
+        ):
+            raise ValueError(
+                "WORKER_LEASE_RENEWAL_INTERVAL_SECONDS must be strictly smaller than WORKER_LEASE_DURATION_SECONDS"
+            )
+        if self.WORKER_RETRY_MAX_DELAY_SECONDS < self.WORKER_RETRY_BASE_DELAY_SECONDS:
+            raise ValueError(
+                "WORKER_RETRY_MAX_DELAY_SECONDS must be greater than or equal to WORKER_RETRY_BASE_DELAY_SECONDS"
             )
         return self
 

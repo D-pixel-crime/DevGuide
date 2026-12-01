@@ -42,11 +42,6 @@ class ExtractedDocument:
     content_sha256: str
     pages: list[ExtractedPage]
 
-    @property
-    def total_characters(self) -> int:
-        """Total character count across all pages."""
-        return sum(len(p.text) for p in self.pages)
-
 
 @dataclass(frozen=True)
 class DocumentChunk:
@@ -150,28 +145,3 @@ class VectorSearchResult:
     file_type: str
     page_number: Optional[int]
     distance: float
-
-
-@dataclass(frozen=True)
-class StoredChunkRecord:
-    """Stored chunk record retrieved from PostgreSQL.
-
-    Attributes:
-        id: Chunk ID.
-        document_id: UUID string of the parent document.
-        chunk_index: Sequential 0-based integer across the document.
-        text: Raw chunk text.
-        filename: Safe filename.
-        file_type: Normalized file type.
-        page_number: 1-based page number for PDF chunks; None for Markdown/TXT.
-        embedding: Optional embedding vector if requested.
-    """
-
-    id: str
-    document_id: str
-    chunk_index: int
-    text: str
-    filename: str
-    file_type: str
-    page_number: Optional[int]
-    embedding: Optional[list[float]] = None

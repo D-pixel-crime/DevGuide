@@ -14,8 +14,12 @@ class DocumentResponse(BaseModel):
     filename: str
     file_type: str
     content_sha256: str
+    ingestion_status: str
     chunk_count: int
+    attempt_count: int = 0
+    failure_reason: Optional[str] = None
     created_at: str
+    updated_at: Optional[str] = None
 
 
 class DocumentListResponse(BaseModel):

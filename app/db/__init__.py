@@ -13,12 +13,13 @@ from app.db.repository import (
     DocumentNotFoundError,
     DocumentRepository,
     DocumentRepositoryError,
+    DocumentStateConflictError,
     DuplicateDocumentError,
+    StaleClaimError,
 )
 from app.models.chunk import (
     ChunkRecord,
     ChunkValidationError,
-    StoredChunkRecord,
     VectorSearchResult,
     format_chunk_id,
 )
@@ -34,10 +35,11 @@ __all__ = [
     "DocumentNotFoundError",
     "DocumentRepository",
     "DocumentRepositoryError",
+    "DocumentStateConflictError",
     "DuplicateDocumentError",
+    "StaleClaimError",
     "ChunkRecord",
     "ChunkValidationError",
     "VectorSearchResult",
-    "StoredChunkRecord",
     "format_chunk_id",
 ]

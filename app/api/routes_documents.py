@@ -13,27 +13,19 @@ from app.db.postgres import (
 from app.db.repository import (
     DocumentNotFoundError,
     DocumentRepository,
+    DocumentStateConflictError,
     DuplicateDocumentError,
 )
-from app.models.chunk import ChunkValidationError
 from app.models.schemas import (
     DocumentDeleteResponse,
     DocumentListResponse,
     DocumentResponse,
     ErrorResponse,
 )
-from app.services.embedding import (
-    EmbeddingAuthenticationError,
-    EmbeddingError,
-    EmbeddingProviderError,
-    GeminiEmbeddingAdapter,
-)
 from app.services.ingestion import (
-    ChunkingError,
     FileSizeLimitExceededError,
     FileValidationError,
     IngestionService,
-    IngestionStorageError,
     TextExtractionError,
 )
 from app.services.storage import (
@@ -105,11 +97,9 @@ def get_ingestion_service(
 ) -> IngestionService:
     """Dependency provider for IngestionService using application-scoped pool and settings."""
     repository = DocumentRepository(db=db, settings=settings)
-    embedding_adapter = GeminiEmbeddingAdapter(settings=settings)
     storage_adapter = SupabaseStorageAdapter(settings=settings)
     return IngestionService(
         repository=repository,
-        embedding_adapter=embedding_adapter,
         storage_adapter=storage_adapter,
         settings=settings,
     )
@@ -118,14 +108,14 @@ def get_ingestion_service(
 @router.post(
     "/documents",
     response_model=DocumentResponse,
-    status_code=status.HTTP_201_CREATED,
-    summary="Upload and index a document",
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Upload and queue a document for asynchronous indexing",
     responses={
-        400: {"model": ErrorResponse, "description": "Unsupported file type, corrupt file, or empty content"},
-        409: {"model": ErrorResponse, "description": "Duplicate document content SHA-256 hash already indexed"},
+        400: {"model": ErrorResponse, "description": "Unsupported file type, corrupt file, or invalid content"},
+        409: {"model": ErrorResponse, "description": "Duplicate document content SHA-256 hash already exists"},
         413: {"model": ErrorResponse, "description": "Uploaded file exceeds maximum allowed upload limit"},
-        500: {"model": ErrorResponse, "description": "Database storage failure or internal server error"},
-        503: {"model": ErrorResponse, "description": "PostgreSQL database unavailable or upstream Gemini API failure"},
+        500: {"model": ErrorResponse, "description": "Database or Storage failure while queueing document"},
+        503: {"model": ErrorResponse, "description": "PostgreSQL database or Supabase Storage unavailable"},
     },
 )
 def upload_document(
@@ -133,12 +123,12 @@ def upload_document(
     service: IngestionService = Depends(get_ingestion_service),
     settings: Settings = Depends(get_app_settings),
 ) -> DocumentResponse:
-    """Upload and index a document (.pdf, .md, or .txt)."""
+    """Validate, store original bytes, and enqueue a document (.pdf, .md, or .txt) for async indexing."""
     max_bytes = settings.MAX_UPLOAD_MB * 1024 * 1024
     try:
         content = read_upload_file_bytes(file, max_bytes=max_bytes)
         filename = file.filename or ""
-        document = service.ingest_document(filename=filename, content=content)
+        document = service.enqueue_document(filename=filename, content=content)
         return DocumentResponse.model_validate(document)
     except FileSizeLimitExceededError as exc:
         raise HTTPException(
@@ -150,7 +140,7 @@ def upload_document(
             status_code=status.HTTP_409_CONFLICT,
             detail=str(exc),
         ) from exc
-    except (FileValidationError, TextExtractionError, ChunkingError) as exc:
+    except (FileValidationError, TextExtractionError) as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
@@ -170,21 +160,13 @@ def upload_document(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Supabase Storage is unavailable",
         ) from exc
-    except (EmbeddingProviderError, EmbeddingAuthenticationError) as exc:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=str(exc),
-        ) from exc
     except (
-        EmbeddingError,
         DatabaseStorageError,
-        IngestionStorageError,
         StorageError,
-        ChunkValidationError,
     ) as exc:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Storage or embedding service failure during ingestion",
+            detail="Storage or database failure while queueing document",
         ) from exc
 
 
@@ -310,4 +292,52 @@ def delete_document(
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Document metadata was deleted from PostgreSQL, but deleting the stored file from Supabase Storage failed",
+        ) from exc
+
+
+@router.post(
+    "/documents/{document_id}/retry",
+    response_model=DocumentResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Manually retry a failed document ingestion job",
+    responses={
+        400: {"model": ErrorResponse, "description": "Invalid document UUID format"},
+        404: {"model": ErrorResponse, "description": "Document not found"},
+        409: {"model": ErrorResponse, "description": "Document is not in failed state"},
+        500: {"model": ErrorResponse, "description": "Database storage failure during retry"},
+        503: {"model": ErrorResponse, "description": "PostgreSQL database unavailable"},
+    },
+)
+def retry_document(
+    document_id: str,
+    service: IngestionService = Depends(get_ingestion_service),
+) -> DocumentResponse:
+    """Re-queue a failed document so the ingestion worker retries processing."""
+    try:
+        document = service.retry_document(document_id)
+        return DocumentResponse.model_validate(document)
+    except DocumentNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Document '{document_id}' not found",
+        ) from exc
+    except DocumentStateConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    except (DatabaseConfigurationError, DatabaseConnectionError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="PostgreSQL database is unavailable",
+        ) from exc
+    except DatabaseStorageError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Database storage failure during document retry",
         ) from exc
