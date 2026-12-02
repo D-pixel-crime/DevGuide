@@ -140,6 +140,16 @@ class PostgresDatabase:
         """Return True if a ConnectionPool has already been opened and closed."""
         return bool(getattr(pool, "closed", False) and getattr(pool, "_opened", False))
 
+    def _reset_failed_open_pool(self) -> None:
+        """Reset pool reference if a failed open left a permanently closed non-injected pool."""
+        if (
+            not self._injected_pool
+            and self._pool is not None
+            and self._is_pool_permanently_closed(self._pool)
+        ):
+            self._pool = None
+        self._opened = False
+
     def open(self) -> None:
         """Initialize and open the shared connection pool without blocking on startup."""
         with self._lock:
@@ -169,22 +179,10 @@ class PostgresDatabase:
                     self.max_size,
                 )
             except (DatabaseConfigurationError, DatabaseConnectionError):
-                if (
-                    not self._injected_pool
-                    and self._pool is not None
-                    and self._is_pool_permanently_closed(self._pool)
-                ):
-                    self._pool = None
-                self._opened = False
+                self._reset_failed_open_pool()
                 raise
             except (psycopg.OperationalError, PoolTimeout) as exc:
-                if (
-                    not self._injected_pool
-                    and self._pool is not None
-                    and self._is_pool_permanently_closed(self._pool)
-                ):
-                    self._pool = None
-                self._opened = False
+                self._reset_failed_open_pool()
                 logger.error(
                     "PostgreSQL connection pool failed to open: %s",
                     type(exc).__name__,
@@ -193,13 +191,7 @@ class PostgresDatabase:
                     "PostgreSQL database is unavailable"
                 ) from exc
             except Exception as exc:
-                if (
-                    not self._injected_pool
-                    and self._pool is not None
-                    and self._is_pool_permanently_closed(self._pool)
-                ):
-                    self._pool = None
-                self._opened = False
+                self._reset_failed_open_pool()
                 logger.error(
                     "Unexpected error opening PostgreSQL connection pool: %s",
                     type(exc).__name__,

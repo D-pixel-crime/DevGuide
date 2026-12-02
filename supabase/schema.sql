@@ -47,16 +47,24 @@ ALTER TABLE documents
     ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
 DO $$
+DECLARE
+    ingestion_status_constraint_def TEXT;
 BEGIN
-    IF NOT EXISTS (
-        SELECT 1
-        FROM pg_constraint
-        WHERE conname = 'chk_documents_ingestion_status'
-          AND conrelid = 'public.documents'::regclass
-    ) THEN
-        ALTER TABLE documents
+    SELECT pg_get_constraintdef(c.oid)
+    INTO ingestion_status_constraint_def
+    FROM pg_constraint c
+    WHERE c.conname = 'chk_documents_ingestion_status'
+      AND c.conrelid = 'public.documents'::regclass;
+
+    IF ingestion_status_constraint_def IS NULL THEN
+        ALTER TABLE public.documents
             ADD CONSTRAINT chk_documents_ingestion_status
-            CHECK (ingestion_status IN ('queued', 'processing', 'ready', 'failed'));
+            CHECK (ingestion_status IN ('uploading', 'queued', 'processing', 'ready', 'failed'));
+    ELSIF position('''uploading''' IN ingestion_status_constraint_def) = 0 THEN
+        ALTER TABLE public.documents
+            DROP CONSTRAINT chk_documents_ingestion_status,
+            ADD CONSTRAINT chk_documents_ingestion_status
+            CHECK (ingestion_status IN ('uploading', 'queued', 'processing', 'ready', 'failed'));
     END IF;
 
     IF NOT EXISTS (
@@ -65,7 +73,7 @@ BEGIN
         WHERE conname = 'chk_documents_attempt_count'
           AND conrelid = 'public.documents'::regclass
     ) THEN
-        ALTER TABLE documents
+        ALTER TABLE public.documents
             ADD CONSTRAINT chk_documents_attempt_count
             CHECK (attempt_count >= 0);
     END IF;
@@ -99,3 +107,7 @@ CREATE INDEX IF NOT EXISTS idx_documents_queued_due
 CREATE INDEX IF NOT EXISTS idx_documents_processing_lease
     ON documents (lease_until ASC)
     WHERE ingestion_status = 'processing';
+
+CREATE INDEX IF NOT EXISTS idx_documents_uploading_updated_at
+    ON public.documents (updated_at ASC, id ASC)
+    WHERE ingestion_status = 'uploading';

@@ -3,10 +3,10 @@
 from dataclasses import dataclass
 from typing import Literal, Optional
 
-IngestionStatus = Literal["queued", "processing", "ready", "failed"]
+IngestionStatus = Literal["uploading", "queued", "processing", "ready", "failed"]
 
 VALID_INGESTION_STATUSES: frozenset[str] = frozenset(
-    {"queued", "processing", "ready", "failed"}
+    {"uploading", "queued", "processing", "ready", "failed"}
 )
 
 

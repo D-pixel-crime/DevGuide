@@ -48,7 +48,7 @@ _DOCUMENT_COLUMNS = """
     updated_at
 """.strip()
 
-INSERT_QUEUED_DOCUMENT_SQL = f"""
+INSERT_UPLOADING_DOCUMENT_SQL = f"""
 INSERT INTO documents (
     id,
     filename,
@@ -58,12 +58,68 @@ INSERT INTO documents (
     chunk_count,
     ingestion_status,
     attempt_count,
-    next_attempt_at,
     created_at,
     updated_at
 )
-VALUES (%s, %s, %s, %s, %s, 0, 'queued', 0, %s, %s, %s)
+VALUES (%s, %s, %s, %s, %s, 0, 'uploading', 0, NOW(), NOW())
 RETURNING {_DOCUMENT_COLUMNS};
+""".strip()
+
+COMPLETE_DOCUMENT_UPLOAD_SQL = f"""
+UPDATE documents
+SET
+    ingestion_status = 'queued',
+    attempt_count = 0,
+    next_attempt_at = NOW(),
+    updated_at = NOW()
+WHERE id = %s
+  AND ingestion_status = 'uploading'
+RETURNING {_DOCUMENT_COLUMNS};
+""".strip()
+
+RENEW_UPLOAD_RESERVATION_SQL = """
+UPDATE documents
+SET updated_at = NOW()
+WHERE id = %s
+  AND ingestion_status = 'uploading'
+RETURNING id::text AS id;
+""".strip()
+
+DELETE_UPLOADING_RESERVATION_SQL = """
+DELETE FROM documents
+WHERE id = %s
+  AND ingestion_status = 'uploading'
+RETURNING id::text AS id;
+""".strip()
+
+LIST_STALE_UPLOADING_DOCUMENTS_SQL = f"""
+SELECT {_DOCUMENT_COLUMNS}
+FROM documents
+WHERE ingestion_status = 'uploading'
+  AND updated_at <= NOW() - (%s * INTERVAL '1 second')
+ORDER BY updated_at ASC, id ASC
+LIMIT %s;
+""".strip()
+
+RECOVER_STALE_UPLOADING_TO_QUEUED_SQL = f"""
+UPDATE documents
+SET
+    ingestion_status = 'queued',
+    attempt_count = 0,
+    next_attempt_at = NOW(),
+    updated_at = NOW()
+WHERE id = %s
+  AND ingestion_status = 'uploading'
+  AND updated_at <= NOW() - (%s * INTERVAL '1 second')
+RETURNING {_DOCUMENT_COLUMNS};
+""".strip()
+
+DELETE_STALE_UPLOADING_DOCUMENT_SQL = """
+DELETE FROM documents
+WHERE id = %s
+  AND ingestion_status = 'uploading'
+  AND updated_at <= NOW() - (%s * INTERVAL '1 second')
+RETURNING id::text AS id;
 """.strip()
 
 INSERT_CHUNK_SQL = """
@@ -381,7 +437,9 @@ def _row_to_document(row: dict[str, Any]) -> Document:
     """Map a PostgreSQL row dict to a Document domain model."""
     status = str(row.get("ingestion_status") or "ready")
     raw_chunk_count = int(row["chunk_count"])
-    effective_chunk_count = 0 if status in ("queued", "processing") else raw_chunk_count
+    effective_chunk_count = (
+        0 if status in ("uploading", "queued", "processing") else raw_chunk_count
+    )
     return Document(
         id=str(row["id"]),
         filename=row["filename"],
@@ -522,7 +580,43 @@ class DocumentRepository:
         """Underlying PostgreSQL database pool manager."""
         return self._db
 
-    def create_queued_document(
+    def _execute_bool_tx(
+        self,
+        sql: str,
+        params: tuple[Any, ...],
+        error_log_label: str,
+        error_message: str,
+    ) -> bool:
+        """Execute a single conditional mutation returning an id row and report whether 1 row matched."""
+        try:
+            with self._db.transaction() as conn:
+                row = conn.execute(sql, params).fetchone()
+                return row is not None
+        except DatabaseError:
+            raise
+        except psycopg.Error as exc:
+            logger.error("Failed to %s: %s", error_log_label, type(exc).__name__)
+            raise DatabaseStorageError(error_message) from exc
+
+    def _execute_doc_tx(
+        self,
+        sql: str,
+        params: tuple[Any, ...],
+        error_log_label: str,
+        error_message: str,
+    ) -> Optional[Document]:
+        """Execute a single conditional mutation returning a document row or None."""
+        try:
+            with self._db.transaction() as conn:
+                row = conn.execute(sql, params).fetchone()
+                return _row_to_document(row) if row is not None else None
+        except DatabaseError:
+            raise
+        except psycopg.Error as exc:
+            logger.error("Failed to %s: %s", error_log_label, type(exc).__name__)
+            raise DatabaseStorageError(error_message) from exc
+
+    def create_uploading_document(
         self,
         filename: str,
         file_type: str,
@@ -530,24 +624,20 @@ class DocumentRepository:
         document_id: str | uuid.UUID | None = None,
         storage_path: Optional[str] = None,
     ) -> Document:
-        """Create a durable queued document record for asynchronous worker processing."""
+        """Insert a durable 'uploading' reservation row before contacting Supabase Storage."""
         final_id = str(uuid.uuid4()) if document_id is None else _validate_uuid(document_id)
-        now_dt = datetime.now(timezone.utc)
-        now_str = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        now_str = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
         try:
             with self._db.transaction() as conn:
                 row = conn.execute(
-                    INSERT_QUEUED_DOCUMENT_SQL,
+                    INSERT_UPLOADING_DOCUMENT_SQL,
                     (
                         final_id,
                         filename,
                         file_type,
                         content_sha256,
                         storage_path,
-                        now_dt,
-                        now_dt,
-                        now_dt,
                     ),
                 ).fetchone()
         except psycopg.errors.UniqueViolation as exc:
@@ -560,8 +650,8 @@ class DocumentRepository:
         except (DatabaseConfigurationError, DatabaseConnectionError, DatabaseStorageError):
             raise
         except psycopg.Error as exc:
-            logger.error("Failed to create queued document: %s", type(exc).__name__)
-            raise DatabaseStorageError("Failed to persist queued document metadata") from exc
+            logger.error("Failed to create uploading document reservation: %s", type(exc).__name__)
+            raise DatabaseStorageError("Failed to persist uploading document reservation") from exc
 
         if row is not None:
             return _row_to_document(row)
@@ -574,10 +664,104 @@ class DocumentRepository:
             chunk_count=0,
             created_at=now_str,
             storage_path=storage_path,
-            ingestion_status="queued",
+            ingestion_status="uploading",
             attempt_count=0,
-            next_attempt_at=now_str,
             updated_at=now_str,
+        )
+
+    def mark_upload_queued(self, document_id: str | uuid.UUID) -> Optional[Document]:
+        """Conditionally transition an 'uploading' reservation to 'queued'.
+
+        Returns the updated Document, or None if the record no longer exists or
+        is no longer in 'uploading' state.
+        """
+        doc_id = _validate_uuid(document_id)
+        return self._execute_doc_tx(
+            COMPLETE_DOCUMENT_UPLOAD_SQL,
+            (doc_id,),
+            "transition uploading document to queued",
+            "Failed to transition uploading document to queued",
+        )
+
+    def renew_upload_reservation(self, document_id: str | uuid.UUID) -> bool:
+        """Conditionally refresh updated_at = NOW() while the document is still 'uploading'."""
+        doc_id = _validate_uuid(document_id)
+        return self._execute_bool_tx(
+            RENEW_UPLOAD_RESERVATION_SQL,
+            (doc_id,),
+            "renew uploading reservation",
+            "Failed to renew uploading reservation",
+        )
+
+    def delete_uploading_reservation(self, document_id: str | uuid.UUID) -> bool:
+        """Conditionally delete an 'uploading' reservation row.
+
+        Returns True if the row was deleted, False if it was already removed or transitioned.
+        """
+        doc_id = _validate_uuid(document_id)
+        return self._execute_bool_tx(
+            DELETE_UPLOADING_RESERVATION_SQL,
+            (doc_id,),
+            "delete uploading reservation",
+            "Failed to delete uploading reservation",
+        )
+
+    def list_stale_uploading_documents(
+        self,
+        grace_period_seconds: float,
+        limit: int,
+    ) -> list[Document]:
+        """Fetch a bounded batch of stale 'uploading' records without holding locks."""
+        if grace_period_seconds <= 0:
+            raise ValueError(f"grace_period_seconds must be positive, got {grace_period_seconds}")
+        if limit <= 0:
+            return []
+
+        try:
+            with self._db.connection() as conn:
+                rows = conn.execute(
+                    LIST_STALE_UPLOADING_DOCUMENTS_SQL,
+                    (float(grace_period_seconds), limit),
+                ).fetchall()
+                return [_row_to_document(row) for row in rows]
+        except DatabaseError:
+            raise
+        except psycopg.Error as exc:
+            logger.error("Failed to list stale uploading documents: %s", type(exc).__name__)
+            raise DatabaseStorageError("Failed to list stale uploading documents") from exc
+
+    def recover_stale_uploading_to_queued(
+        self,
+        document_id: str | uuid.UUID,
+        grace_period_seconds: float,
+    ) -> Optional[Document]:
+        """Conditionally promote a still-stale 'uploading' document to 'queued'."""
+        doc_id = _validate_uuid(document_id)
+        if grace_period_seconds <= 0:
+            raise ValueError(f"grace_period_seconds must be positive, got {grace_period_seconds}")
+
+        return self._execute_doc_tx(
+            RECOVER_STALE_UPLOADING_TO_QUEUED_SQL,
+            (doc_id, float(grace_period_seconds)),
+            "recover stale uploading document",
+            "Failed to recover stale uploading document",
+        )
+
+    def delete_stale_uploading_document(
+        self,
+        document_id: str | uuid.UUID,
+        grace_period_seconds: float,
+    ) -> bool:
+        """Conditionally delete a still-stale 'uploading' document reservation."""
+        doc_id = _validate_uuid(document_id)
+        if grace_period_seconds <= 0:
+            raise ValueError(f"grace_period_seconds must be positive, got {grace_period_seconds}")
+
+        return self._execute_bool_tx(
+            DELETE_STALE_UPLOADING_DOCUMENT_SQL,
+            (doc_id, float(grace_period_seconds)),
+            "delete stale uploading document",
+            "Failed to delete stale uploading document",
         )
 
     def list_documents(self) -> list[Document]:
@@ -736,18 +920,12 @@ class DocumentRepository:
         if lease_duration_seconds <= 0:
             raise ValueError(f"lease_duration_seconds must be positive, got {lease_duration_seconds}")
 
-        try:
-            with self._db.transaction() as conn:
-                row = conn.execute(
-                    RENEW_DOCUMENT_LEASE_SQL,
-                    (lease_duration_seconds, doc_id, claim_token),
-                ).fetchone()
-                return row is not None
-        except DatabaseError:
-            raise
-        except psycopg.Error as exc:
-            logger.error("Failed to renew document lease: %s", type(exc).__name__)
-            raise DatabaseStorageError("Failed to renew document lease") from exc
+        return self._execute_bool_tx(
+            RENEW_DOCUMENT_LEASE_SQL,
+            (lease_duration_seconds, doc_id, claim_token),
+            "renew document lease",
+            "Failed to renew document lease",
+        )
 
     def release_claimed_job(
         self,
@@ -759,18 +937,12 @@ class DocumentRepository:
         if not claim_token or not isinstance(claim_token, str):
             raise ValueError("claim_token must be a non-empty string")
 
-        try:
-            with self._db.transaction() as conn:
-                row = conn.execute(
-                    RELEASE_CLAIMED_JOB_SQL,
-                    (doc_id, claim_token),
-                ).fetchone()
-                return row is not None
-        except DatabaseError:
-            raise
-        except psycopg.Error as exc:
-            logger.error("Failed to release claimed job: %s", type(exc).__name__)
-            raise DatabaseStorageError("Failed to release claimed job") from exc
+        return self._execute_bool_tx(
+            RELEASE_CLAIMED_JOB_SQL,
+            (doc_id, claim_token),
+            "release claimed job",
+            "Failed to release claimed job",
+        )
 
     def complete_document_ingestion(
         self,
@@ -835,24 +1007,19 @@ class DocumentRepository:
         if retry_delay_seconds is not None and retry_delay_seconds < 0:
             raise ValueError(f"retry_delay_seconds must be non-negative, got {retry_delay_seconds}")
 
-        try:
-            with self._db.transaction() as conn:
-                if retry_delay_seconds is not None:
-                    row = conn.execute(
-                        SCHEDULE_DOCUMENT_RETRY_SQL,
-                        (float(retry_delay_seconds), failure_reason, doc_id, claim_token),
-                    ).fetchone()
-                else:
-                    row = conn.execute(
-                        MARK_DOCUMENT_FAILED_SQL,
-                        (failure_reason, doc_id, claim_token),
-                    ).fetchone()
-                return _row_to_document(row) if row is not None else None
-        except DatabaseError:
-            raise
-        except psycopg.Error as exc:
-            logger.error("Failed to record document failure: %s", type(exc).__name__)
-            raise DatabaseStorageError("Failed to record document failure") from exc
+        if retry_delay_seconds is not None:
+            sql = SCHEDULE_DOCUMENT_RETRY_SQL
+            params: tuple[Any, ...] = (float(retry_delay_seconds), failure_reason, doc_id, claim_token)
+        else:
+            sql = MARK_DOCUMENT_FAILED_SQL
+            params = (failure_reason, doc_id, claim_token)
+
+        return self._execute_doc_tx(
+            sql,
+            params,
+            "record document failure",
+            "Failed to record document failure",
+        )
 
     def search_similar_chunks(
         self,

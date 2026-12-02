@@ -64,6 +64,7 @@ class WorkerRuntime:
             repository=self._repository,
             channel=self._channel,
             settings=self._settings,
+            storage_adapter=self._storage_adapter,
         )
         self._processor = DocumentJobProcessor(
             repository=self._repository,

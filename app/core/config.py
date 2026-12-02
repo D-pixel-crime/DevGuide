@@ -34,6 +34,9 @@ class Settings(BaseSettings):
     MAX_COSINE_DISTANCE: float = Field(default=0.70, ge=0.0, le=2.0)
     MAX_UPLOAD_MB: int = Field(default=10, gt=0)
     MAX_CONTEXT_CHARS: int = Field(default=12000, gt=0)
+    STORAGE_REQUEST_TIMEOUT_SECONDS: float = Field(default=30.0, gt=0.0)
+    UPLOAD_RECOVERY_GRACE_PERIOD_SECONDS: float = Field(default=120.0, gt=0.0)
+    UPLOAD_RECOVERY_BATCH_SIZE: int = Field(default=10, ge=1)
 
     # Asynchronous ingestion worker settings
     WORKER_CONCURRENCY: int = Field(default=2, ge=1)
@@ -52,6 +55,11 @@ class Settings(BaseSettings):
         if self.WORKER_LEASE_RENEWAL_INTERVAL_SECONDS is not None:
             return self.WORKER_LEASE_RENEWAL_INTERVAL_SECONDS
         return min(30.0, max(0.5, self.WORKER_LEASE_DURATION_SECONDS / 4.0))
+
+    @property
+    def effective_upload_heartbeat_interval_seconds(self) -> float:
+        """Resolved interval for upload reservation heartbeat, comfortably below grace period."""
+        return min(30.0, max(0.05, self.UPLOAD_RECOVERY_GRACE_PERIOD_SECONDS / 4.0))
 
     @field_validator("APP_HOST")
     @classmethod
@@ -99,6 +107,10 @@ class Settings(BaseSettings):
         if self.WORKER_RETRY_MAX_DELAY_SECONDS < self.WORKER_RETRY_BASE_DELAY_SECONDS:
             raise ValueError(
                 "WORKER_RETRY_MAX_DELAY_SECONDS must be greater than or equal to WORKER_RETRY_BASE_DELAY_SECONDS"
+            )
+        if self.UPLOAD_RECOVERY_GRACE_PERIOD_SECONDS <= self.STORAGE_REQUEST_TIMEOUT_SECONDS:
+            raise ValueError(
+                "UPLOAD_RECOVERY_GRACE_PERIOD_SECONDS must be strictly greater than STORAGE_REQUEST_TIMEOUT_SECONDS"
             )
         return self
 

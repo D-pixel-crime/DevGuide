@@ -1,5 +1,6 @@
 """Supabase Storage adapter for retaining and removing original uploaded documents."""
 
+import math
 import pathlib
 import re
 import unicodedata
@@ -9,7 +10,7 @@ from urllib.parse import urlparse
 
 import httpx
 from storage3.utils import StorageException
-from supabase import Client, create_client
+from supabase import Client, ClientOptions, create_client
 
 from app.core.config import Settings, get_settings
 from app.core.logging import get_logger
@@ -23,6 +24,22 @@ _CONTENT_TYPE_BY_FILE_TYPE: dict[str, str] = {
 }
 
 _SAFE_OBJECT_SEGMENT_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+_DEFINITIVE_UPLOAD_REJECTION_STATUSES: frozenset[int] = frozenset(
+    {400, 401, 403, 404, 413, 415, 422}
+)
+
+
+def _is_definitive_upload_rejection(status_code: Any) -> bool:
+    """Return True if an HTTP status code from Storage definitively rejected storing the object."""
+    if status_code is None or isinstance(status_code, bool):
+        return False
+    try:
+        numeric = int(status_code)
+    except (TypeError, ValueError):
+        return False
+    return numeric in _DEFINITIVE_UPLOAD_REJECTION_STATUSES
 
 
 class StorageError(Exception):
@@ -39,6 +56,17 @@ class StorageConnectionError(StorageError):
 
 class StorageUploadError(StorageError):
     """Raised when uploading an object to Supabase Storage fails."""
+
+    def __init__(
+        self,
+        message: str = "Supabase Storage upload failed",
+        *,
+        status_code: Optional[int | str] = None,
+        is_definitive: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.is_definitive = is_definitive
 
 
 class StorageDownloadError(StorageError):
@@ -125,15 +153,27 @@ class SupabaseStorageAdapter:
         bucket: Optional[str] = None,
         client: Optional[Any] = None,
         settings: Optional[Settings] = None,
+        timeout_seconds: Optional[float] = None,
     ) -> None:
         self._explicit_url = supabase_url
         self._explicit_service_role_key = service_role_key
         self._explicit_bucket = bucket
         self._client = client
         self._settings = settings
+        self._explicit_timeout_seconds = timeout_seconds
 
     def _resolve_settings(self) -> Settings:
         return self._settings if self._settings is not None else get_settings()
+
+    @property
+    def timeout_seconds(self) -> float:
+        """Configured per-request Storage HTTP timeout in seconds."""
+        raw = self._explicit_timeout_seconds
+        if raw is None:
+            raw = self._resolve_settings().STORAGE_REQUEST_TIMEOUT_SECONDS
+        if raw <= 0:
+            raise StorageConfigurationError("STORAGE_REQUEST_TIMEOUT_SECONDS must be positive")
+        return float(raw)
 
     @property
     def supabase_url(self) -> Optional[str]:
@@ -188,8 +228,89 @@ class SupabaseStorageAdapter:
                 "SUPABASE_SERVICE_ROLE_KEY is not configured. Set SUPABASE_SERVICE_ROLE_KEY before performing Storage operations."
             )
 
-        self._client = create_client(url, key)
+        timeout = self.timeout_seconds
+        http_client = httpx.Client(
+            timeout=timeout,
+            follow_redirects=True,
+            http2=True,
+        )
+        options = ClientOptions(
+            httpx_client=http_client,
+            storage_client_timeout=max(1, int(math.ceil(timeout))),
+        )
+        self._client = create_client(url, key, options=options)
         return self._client
+
+    def _translate_storage_error(
+        self,
+        exc: Exception,
+        *,
+        operation: str,
+        bucket_name: str,
+        storage_path: str,
+        action_label: str,
+    ) -> StorageError:
+        """Translate transport or Supabase Storage exceptions into safe domain errors."""
+        if isinstance(
+            exc,
+            (
+                httpx.TimeoutException,
+                TimeoutError,
+                httpx.ConnectError,
+                httpx.NetworkError,
+                ConnectionError,
+            ),
+        ):
+            logger.error(
+                "Supabase Storage connection failure (bucket=%s, storage_path=%s, operation=%s): %s",
+                bucket_name,
+                storage_path,
+                operation,
+                type(exc).__name__,
+            )
+            return StorageConnectionError(
+                f"Failed to connect to Supabase Storage during {action_label}"
+            )
+
+        if isinstance(exc, StorageException):
+            status_code = getattr(exc, "status", None)
+            err_code = str(getattr(exc, "code", "") or "").lower()
+            logger.error(
+                "Supabase Storage %s error (bucket=%s, storage_path=%s, operation=%s, status=%s): %s",
+                action_label,
+                bucket_name,
+                storage_path,
+                operation,
+                status_code,
+                type(exc).__name__,
+            )
+            if operation == "upload":
+                return StorageUploadError(
+                    "Supabase Storage rejected document upload",
+                    status_code=status_code,
+                    is_definitive=_is_definitive_upload_rejection(status_code),
+                )
+            if str(status_code) == "404" or "not_found" in err_code:
+                return StorageObjectNotFoundError(
+                    "Stored document object was not found in Supabase Storage"
+                )
+            if operation == "download":
+                return StorageDownloadError("Supabase Storage rejected document download")
+            return StorageDeletionError("Supabase Storage rejected object deletion")
+
+        logger.error(
+            "Unexpected Supabase Storage %s failure (bucket=%s, storage_path=%s, operation=%s): %s",
+            action_label,
+            bucket_name,
+            storage_path,
+            operation,
+            type(exc).__name__,
+        )
+        if operation == "upload":
+            return StorageUploadError("Unexpected error during Supabase Storage upload")
+        if operation == "download":
+            return StorageDownloadError("Unexpected error during Supabase Storage download")
+        return StorageDeletionError("Unexpected error during Supabase Storage deletion")
 
     def upload_bytes(
         self,
@@ -222,37 +343,13 @@ class SupabaseStorageAdapter:
             )
         except StorageConfigurationError:
             raise
-        except (httpx.TimeoutException, TimeoutError, httpx.ConnectError, httpx.NetworkError, ConnectionError) as exc:
-            logger.error(
-                "Supabase Storage connection failure (bucket=%s, storage_path=%s, operation=upload): %s",
-                bucket_name,
-                validated_path,
-                type(exc).__name__,
-            )
-            raise StorageConnectionError(
-                "Failed to connect to Supabase Storage during upload"
-            ) from exc
-        except StorageException as exc:
-            status_code = getattr(exc, "status", None)
-            logger.error(
-                "Supabase Storage upload error (bucket=%s, storage_path=%s, operation=upload, status=%s): %s",
-                bucket_name,
-                validated_path,
-                status_code,
-                type(exc).__name__,
-            )
-            raise StorageUploadError(
-                "Supabase Storage rejected document upload"
-            ) from exc
         except Exception as exc:
-            logger.error(
-                "Unexpected Supabase Storage upload failure (bucket=%s, storage_path=%s, operation=upload): %s",
-                bucket_name,
-                validated_path,
-                type(exc).__name__,
-            )
-            raise StorageUploadError(
-                "Unexpected error during Supabase Storage upload"
+            raise self._translate_storage_error(
+                exc,
+                operation="upload",
+                bucket_name=bucket_name,
+                storage_path=validated_path,
+                action_label="upload",
             ) from exc
 
         return validated_path
@@ -273,42 +370,13 @@ class SupabaseStorageAdapter:
             data = client.storage.from_(bucket_name).download(validated_path)
         except StorageConfigurationError:
             raise
-        except (httpx.TimeoutException, TimeoutError, httpx.ConnectError, httpx.NetworkError, ConnectionError) as exc:
-            logger.error(
-                "Supabase Storage connection failure (bucket=%s, storage_path=%s, operation=download): %s",
-                bucket_name,
-                validated_path,
-                type(exc).__name__,
-            )
-            raise StorageConnectionError(
-                "Failed to connect to Supabase Storage during download"
-            ) from exc
-        except StorageException as exc:
-            status_code = getattr(exc, "status", None)
-            err_code = str(getattr(exc, "code", "") or "").lower()
-            logger.error(
-                "Supabase Storage download error (bucket=%s, storage_path=%s, operation=download, status=%s): %s",
-                bucket_name,
-                validated_path,
-                status_code,
-                type(exc).__name__,
-            )
-            if str(status_code) == "404" or "not_found" in err_code:
-                raise StorageObjectNotFoundError(
-                    "Stored document object was not found in Supabase Storage"
-                ) from exc
-            raise StorageDownloadError(
-                "Supabase Storage rejected document download"
-            ) from exc
         except Exception as exc:
-            logger.error(
-                "Unexpected Supabase Storage download failure (bucket=%s, storage_path=%s, operation=download): %s",
-                bucket_name,
-                validated_path,
-                type(exc).__name__,
-            )
-            raise StorageDownloadError(
-                "Unexpected error during Supabase Storage download"
+            raise self._translate_storage_error(
+                exc,
+                operation="download",
+                bucket_name=bucket_name,
+                storage_path=validated_path,
+                action_label="download",
             ) from exc
 
         if not isinstance(data, (bytes, bytearray)) or len(data) == 0:
@@ -331,35 +399,11 @@ class SupabaseStorageAdapter:
             client.storage.from_(bucket_name).remove([validated_path])
         except StorageConfigurationError:
             raise
-        except (httpx.TimeoutException, TimeoutError, httpx.ConnectError, httpx.NetworkError, ConnectionError) as exc:
-            logger.error(
-                "Supabase Storage connection failure (bucket=%s, storage_path=%s, operation=remove): %s",
-                bucket_name,
-                validated_path,
-                type(exc).__name__,
-            )
-            raise StorageConnectionError(
-                "Failed to connect to Supabase Storage during deletion"
-            ) from exc
-        except StorageException as exc:
-            status_code = getattr(exc, "status", None)
-            logger.error(
-                "Supabase Storage delete error (bucket=%s, storage_path=%s, operation=remove, status=%s): %s",
-                bucket_name,
-                validated_path,
-                status_code,
-                type(exc).__name__,
-            )
-            raise StorageDeletionError(
-                "Supabase Storage rejected object deletion"
-            ) from exc
         except Exception as exc:
-            logger.error(
-                "Unexpected Supabase Storage delete failure (bucket=%s, storage_path=%s, operation=remove): %s",
-                bucket_name,
-                validated_path,
-                type(exc).__name__,
-            )
-            raise StorageDeletionError(
-                "Unexpected error during Supabase Storage deletion"
+            raise self._translate_storage_error(
+                exc,
+                operation="remove",
+                bucket_name=bucket_name,
+                storage_path=validated_path,
+                action_label="deletion",
             ) from exc

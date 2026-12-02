@@ -129,7 +129,7 @@ def _wake_worker_runtime(request: Request) -> None:
     summary="Upload and queue a document for asynchronous indexing",
     responses={
         400: {"model": ErrorResponse, "description": "Unsupported file type, corrupt file, or invalid content"},
-        409: {"model": ErrorResponse, "description": "Duplicate document content SHA-256 hash already exists"},
+        409: {"model": ErrorResponse, "description": "Duplicate document content SHA-256 hash or upload state conflict"},
         413: {"model": ErrorResponse, "description": "Uploaded file exceeds maximum allowed upload limit"},
         500: {"model": ErrorResponse, "description": "Database or Storage failure while queueing document"},
         503: {"model": ErrorResponse, "description": "PostgreSQL database or Supabase Storage unavailable"},
@@ -154,7 +154,7 @@ def upload_document(
             status_code=getattr(status, "HTTP_413_CONTENT_TOO_LARGE", 413),
             detail=str(exc),
         ) from exc
-    except DuplicateDocumentError as exc:
+    except (DuplicateDocumentError, DocumentStateConflictError) as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=str(exc),

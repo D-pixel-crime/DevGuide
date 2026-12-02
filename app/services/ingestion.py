@@ -2,18 +2,22 @@
 
 import hashlib
 import pathlib
+import threading
 import unicodedata
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Optional
+from typing import NoReturn, Optional
 
 import pymupdf
 
 from app.core.config import Settings, get_settings
 from app.core.logging import get_logger
+from app.db.postgres import DatabaseError
 from app.db.repository import (
+    DocumentNotFoundError,
     DocumentRepository,
+    DocumentStateConflictError,
     DuplicateDocumentError,
 )
 from app.models.chunk import ChunkRecord, DocumentChunk, ExtractedDocument, ExtractedPage
@@ -21,7 +25,10 @@ from app.models.document import Document
 from app.models.upload import ValidatedUpload
 from app.services.embedding import GeminiEmbeddingAdapter
 from app.services.storage import (
+    StorageConfigurationError,
     StorageDeletionError,
+    StorageObjectNotFoundError,
+    StorageUploadError,
     SupabaseStorageAdapter,
     build_storage_path,
     content_type_for_file_type,
@@ -517,6 +524,65 @@ def build_chunk_records_for_upload(
     ]
 
 
+class _UploadHeartbeat:
+    """Lightweight per-upload heartbeat thread refreshing updated_at during Storage upload."""
+
+    def __init__(
+        self,
+        repository: DocumentRepository,
+        document_id: str,
+        interval_seconds: float,
+    ) -> None:
+        self._repository = repository
+        self._document_id = document_id
+        self._interval_seconds = interval_seconds
+        self._stop_event = threading.Event()
+        self.ownership_lost = threading.Event()
+        self._thread = threading.Thread(
+            target=self._run,
+            name=f"upload-heartbeat-{document_id[:8]}",
+            daemon=False,
+        )
+
+    def start(self) -> None:
+        """Start periodic reservation heartbeat."""
+        self._thread.start()
+
+    def stop(self, timeout: float = 2.0) -> None:
+        """Signal heartbeat thread to stop and wait until it exits completely."""
+        self._stop_event.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=timeout)
+            if self._thread.is_alive():
+                logger.warning(
+                    "Upload heartbeat thread for document %s still running after %.1fs; waiting for exit",
+                    self._document_id,
+                    timeout,
+                )
+                self._thread.join()
+
+    def _run(self) -> None:
+        while not self._stop_event.wait(timeout=self._interval_seconds):
+            try:
+                renewed = self._repository.renew_upload_reservation(self._document_id)
+            except Exception as exc:
+                logger.warning(
+                    "Upload reservation heartbeat failed for document %s: %s",
+                    self._document_id,
+                    type(exc).__name__,
+                )
+                continue
+
+            if not renewed:
+                logger.warning(
+                    "Lost upload reservation ownership for document %s (no longer uploading)",
+                    self._document_id,
+                )
+                self.ownership_lost.set()
+                self._stop_event.set()
+                break
+
+
 class IngestionService:
     """Orchestration service for asynchronous document enqueueing, metadata lookup, retry, and deletion.
 
@@ -560,33 +626,122 @@ class IngestionService:
         document_id: str,
         storage_path: str,
     ) -> None:
-        """Attempt to delete an uploaded Storage object after a post-upload failure."""
+        """Attempt to delete an uploaded Storage object after a post-upload conflict."""
         try:
             self._storage_adapter.delete_object(storage_path)
+        except StorageObjectNotFoundError:
+            return
         except Exception as cleanup_exc:
             logger.error(
-                "Failed to clean up Supabase Storage object after ingestion failure "
+                "Failed to clean up Supabase Storage object after upload completion conflict "
                 "(document_id=%s, storage_path=%s, operation=cleanup_delete): %s",
                 document_id,
                 storage_path,
                 type(cleanup_exc).__name__,
             )
 
+    def _best_effort_delete_uploading_reservation(self, document_id: str) -> None:
+        """Attempt to conditionally remove an 'uploading' reservation row."""
+        try:
+            self._repository.delete_uploading_reservation(document_id)
+        except Exception as cleanup_exc:
+            logger.error(
+                "Failed to remove uploading document reservation after Storage failure "
+                "(document_id=%s, operation=cleanup_reservation): %s",
+                document_id,
+                type(cleanup_exc).__name__,
+            )
+
+    def _cleanup_after_storage_upload_failure(
+        self,
+        document_id: str,
+        storage_path: str,
+        exc: Exception,
+    ) -> None:
+        """Clean up safely after a Storage upload error without deleting reservations on uncertain outcomes."""
+        is_definitive_no_op = isinstance(exc, (StorageConfigurationError, ValueError)) or (
+            isinstance(exc, StorageUploadError) and exc.is_definitive
+        )
+        if is_definitive_no_op:
+            self._best_effort_delete_uploading_reservation(document_id)
+            return
+
+        logger.warning(
+            "Storage upload failed with uncertain outcome; retaining uploading reservation for stale recovery "
+            "(document_id=%s, storage_path=%s, error_type=%s)",
+            document_id,
+            storage_path,
+            type(exc).__name__,
+        )
+
+    def _handle_zero_row_upload_completion(
+        self,
+        document_id: str,
+        storage_path: str,
+    ) -> NoReturn:
+        """Handle zero-row mark_upload_queued() without deleting objects referenced by recovered rows."""
+        try:
+            current = self._repository.get_document(document_id)
+        except DocumentNotFoundError as exc:
+            self._best_effort_delete_storage_object(
+                document_id=document_id,
+                storage_path=storage_path,
+            )
+            raise DocumentStateConflictError(
+                f"Upload reservation for document '{document_id}' no longer exists"
+            ) from exc
+        except DatabaseError as exc:
+            logger.error(
+                "Failed to inspect document state after zero-row upload completion; "
+                "preserving Storage object (document_id=%s, storage_path=%s): %s",
+                document_id,
+                storage_path,
+                type(exc).__name__,
+            )
+            raise
+        except Exception as exc:
+            logger.error(
+                "Unexpected error inspecting document state after zero-row upload completion; "
+                "preserving Storage object (document_id=%s, storage_path=%s): %s",
+                document_id,
+                storage_path,
+                type(exc).__name__,
+            )
+            raise DocumentStateConflictError(
+                f"Upload reservation for document '{document_id}' is no longer in 'uploading' state"
+            ) from exc
+
+        logger.warning(
+            "Upload completion lost race against existing document state '%s'; "
+            "preserving Storage object (document_id=%s, storage_path=%s)",
+            current.ingestion_status,
+            document_id,
+            storage_path,
+        )
+        raise DocumentStateConflictError(
+            f"Upload reservation for document '{document_id}' is already in '{current.ingestion_status}' state"
+        )
+
     def enqueue_document(
         self,
         filename: str,
         content: bytes | bytearray,
     ) -> Document:
-        """Validate, upload original bytes to Storage, and enqueue a durable document job.
+        """Validate, reserve an 'uploading' row, upload bytes to Storage with heartbeat, and queue the job.
 
         Pipeline:
         1. validate_upload: validates filename, size, file_type, content consistency, sha256.
-        2. Duplicate check by SHA-256 against PostgreSQL; reject before uploading a second object.
+        2. Duplicate check by SHA-256 against PostgreSQL; reject before reserving or uploading.
         3. Generate document UUID and server-generated storage path '<document_uuid>/<safe_filename>'.
-        4. Upload original bytes to private Supabase Storage bucket.
-        5. Insert queued document metadata row in PostgreSQL (chunk_count=0, attempt_count=0).
-        6. If PostgreSQL insertion fails (including unique constraint race), perform best-effort
-           cleanup of the newly uploaded Storage object.
+        4. Insert an 'uploading' reservation row in a short PostgreSQL transaction (committed
+           and closed before contacting Supabase Storage).
+        5. Upload original bytes to private Supabase Storage bucket outside any DB transaction
+           while a per-upload heartbeat thread refreshes updated_at = NOW() conditionally.
+           On Storage error, retain the 'uploading' reservation for ambiguous failures and
+           only remove it directly when it is certain no Storage object was created.
+        6. Conditionally transition 'uploading' -> 'queued' (WHERE id = doc_id AND ingestion_status = 'uploading').
+           If 0 rows are affected, inspect current DB state: only delete Storage if confirmed absent,
+           preserve Storage if the document exists or lookup fails, and never return 202.
         """
         upload = validate_upload(
             filename=filename,
@@ -603,26 +758,55 @@ class IngestionService:
         doc_id = str(uuid.uuid4())
         storage_path = build_storage_path(doc_id, upload.filename)
 
-        self._storage_adapter.upload_bytes(
+        self._repository.create_uploading_document(
+            filename=upload.filename,
+            file_type=upload.file_type,
+            content_sha256=upload.content_sha256,
+            document_id=doc_id,
             storage_path=storage_path,
-            content=upload.content,
-            content_type=content_type_for_file_type(upload.file_type),
         )
 
+        heartbeat = _UploadHeartbeat(
+            repository=self._repository,
+            document_id=doc_id,
+            interval_seconds=self._settings.effective_upload_heartbeat_interval_seconds,
+        )
+        heartbeat.start()
         try:
-            return self._repository.create_queued_document(
-                filename=upload.filename,
-                file_type=upload.file_type,
-                content_sha256=upload.content_sha256,
+            try:
+                self._storage_adapter.upload_bytes(
+                    storage_path=storage_path,
+                    content=upload.content,
+                    content_type=content_type_for_file_type(upload.file_type),
+                )
+            finally:
+                heartbeat.stop()
+        except Exception as upload_exc:
+            self._cleanup_after_storage_upload_failure(
                 document_id=doc_id,
                 storage_path=storage_path,
-            )
-        except Exception:
-            self._best_effort_delete_storage_object(
-                document_id=doc_id,
-                storage_path=storage_path,
+                exc=upload_exc,
             )
             raise
+
+        try:
+            queued_doc = self._repository.mark_upload_queued(doc_id)
+        except Exception as exc:
+            logger.error(
+                "Failed to transition uploading document to queued; "
+                "retaining Storage object for recovery (document_id=%s): %s",
+                doc_id,
+                type(exc).__name__,
+            )
+            raise
+
+        if queued_doc is None:
+            self._handle_zero_row_upload_completion(
+                document_id=doc_id,
+                storage_path=storage_path,
+            )
+
+        return queued_doc
 
     def retry_document(self, document_id: str) -> Document:
         """Manually re-queue a failed document for ingestion processing."""
@@ -637,6 +821,13 @@ class IngestionService:
         if storage_path:
             try:
                 self._storage_adapter.delete_object(storage_path)
+            except StorageObjectNotFoundError:
+                logger.info(
+                    "Storage object already absent during document deletion "
+                    "(document_id=%s, storage_path=%s)",
+                    canonical_id,
+                    storage_path,
+                )
             except Exception as exc:
                 logger.error(
                     "Failed to delete document object from Supabase Storage after PostgreSQL deletion "
