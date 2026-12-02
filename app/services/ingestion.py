@@ -523,7 +523,7 @@ class IngestionService:
     Coordinates document upload validation, duplicate short-circuiting, Supabase Storage
     retention of original bytes, queued job creation in PostgreSQL, manual retries, and deletion.
     Text extraction, chunking, embedding generation, and chunk persistence run exclusively in
-    the separate ingestion worker process.
+    the in-process background worker pool.
     """
 
     def __init__(

@@ -13,33 +13,35 @@ from app.api.routes_health import router as health_router
 from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging, get_logger
 from app.db.postgres import PostgresDatabase
+from worker.runtime import WorkerRuntime
 
 logger = get_logger("app.main")
 
 
 @asynccontextmanager
 async def default_lifespan(app_instance: FastAPI) -> AsyncGenerator[None, None]:
-    """Lifespan context manager to open and close the shared PostgreSQL pool."""
+    """Lifespan context manager for the shared PostgreSQL pool and worker runtime."""
     db: Optional[PostgresDatabase] = getattr(app_instance.state, "db", None)
-    if db is not None and db.is_configured:
-        try:
-            db.open()
-            app_instance.state.db_initialized = True
-            app_instance.state.db_init_error = None
-        except Exception as exc:
-            logger.error(
-                "Failed to initialize PostgreSQL connection pool during startup: %s",
-                type(exc).__name__,
-            )
-            app_instance.state.db_initialized = False
-            app_instance.state.db_init_error = type(exc).__name__
-    else:
-        app_instance.state.db_initialized = False
-        app_instance.state.db_init_error = None
-
+    worker_runtime: Optional[WorkerRuntime] = getattr(
+        app_instance.state, "worker_runtime", None
+    )
     try:
+        if db is not None and db.is_configured:
+            try:
+                db.open()
+            except Exception as exc:
+                logger.error(
+                    "Failed to initialize PostgreSQL connection pool during startup: %s",
+                    type(exc).__name__,
+                )
+
+            if worker_runtime is not None:
+                worker_runtime.start()
+
         yield
     finally:
+        if worker_runtime is not None:
+            worker_runtime.stop()
         if db is not None:
             db.close()
 
@@ -49,6 +51,7 @@ def create_app(
     readiness_checks: Optional[dict[str, Callable[[], Any]]] = None,
     lifespan_handler: Optional[Any] = None,
     db: Optional[PostgresDatabase] = None,
+    worker_runtime: Optional[WorkerRuntime] = None,
 ) -> FastAPI:
     """Application factory for DevGuide.
 
@@ -71,24 +74,32 @@ def create_app(
         lifespan=effective_lifespan,
     )
 
-    # Store resolved settings and database pool manager in application state
+    # Store resolved settings, shared database pool manager, and worker runtime in app state
     app.state.settings = resolved_settings
+    pool_max_size = max(
+        resolved_settings.DB_POOL_MAX_SIZE,
+        resolved_settings.WORKER_CONCURRENCY * 2 + 4,
+    )
     resolved_db = (
         db
         if db is not None
         else PostgresDatabase(
             db_url=resolved_settings.SUPABASE_DB_URL,
-            max_size=resolved_settings.DB_POOL_MAX_SIZE,
+            max_size=pool_max_size,
             settings=resolved_settings,
         )
     )
     app.state.db = resolved_db
-    app.state.db_initialized = False
-    app.state.db_init_error = None
+    app.state.worker_runtime = (
+        worker_runtime
+        if worker_runtime is not None
+        else WorkerRuntime(
+            settings=resolved_settings,
+            db=resolved_db,
+        )
+    )
 
     def postgres_readiness_wrapper() -> str:
-        if getattr(app.state, "db_init_error", None) is not None:
-            return "error"
         return resolved_db.check_readiness()
 
     app.state.readiness_checks = (

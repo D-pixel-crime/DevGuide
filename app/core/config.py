@@ -19,7 +19,7 @@ class Settings(BaseSettings):
     APP_HOST: str = "127.0.0.1"
     APP_PORT: int = Field(default=8000, ge=1, le=65535)
     SUPABASE_DB_URL: Optional[str] = None
-    DB_POOL_MAX_SIZE: int = Field(default=5, ge=1)
+    DB_POOL_MAX_SIZE: int = Field(default=8, ge=1)
     SUPABASE_URL: Optional[str] = None
     SUPABASE_SERVICE_ROLE_KEY: Optional[str] = None
     SUPABASE_STORAGE_BUCKET: str = "devguide-documents"
@@ -38,7 +38,7 @@ class Settings(BaseSettings):
     # Asynchronous ingestion worker settings
     WORKER_CONCURRENCY: int = Field(default=2, ge=1)
     WORKER_CHANNEL_CAPACITY: int = Field(default=4, ge=1)
-    WORKER_POLL_INTERVAL_SECONDS: float = Field(default=2.0, gt=0.0)
+    WORKER_RECOVERY_INTERVAL_SECONDS: float = Field(default=30.0, gt=0.0)
     WORKER_LEASE_DURATION_SECONDS: int = Field(default=120, ge=5)
     WORKER_LEASE_RENEWAL_INTERVAL_SECONDS: Optional[float] = Field(default=None, gt=0.0)
     WORKER_MAX_ATTEMPTS: int = Field(default=3, ge=1)

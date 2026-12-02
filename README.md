@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-DevGuide is a local developer documentation assistant built with Retrieval-Augmented Generation (RAG). You upload `.pdf`, `.md`, or `.txt` files through a FastAPI server, a separate background worker indexes them into Supabase PostgreSQL + `pgvector`, and you can ask natural-language questions to receive answers grounded in your documents with source citations.
+DevGuide is a local developer documentation assistant built with Retrieval-Augmented Generation (RAG). You upload `.pdf`, `.md`, or `.txt` files through a FastAPI server, an in-process bounded background worker pool indexes them into Supabase PostgreSQL + `pgvector`, and you can ask natural-language questions to receive answers grounded in your documents with source citations.
 
 ## Tech Stack
 
@@ -15,7 +15,7 @@ DevGuide is a local developer documentation assistant built with Retrieval-Augme
 ## Features
 
 - **Document uploads:** Validates `.pdf`, `.md`, and `.txt` files, rejects duplicates, and stores originals in private Supabase Storage.
-- **Asynchronous ingestion:** The API stores the original file, queues it for processing, and returns `202 Accepted`. A separate worker extracts, chunks, embeds, and indexes the document.
+- **Asynchronous ingestion:** The API stores the original file, queues it in PostgreSQL, wakes the in-process worker scheduler, and returns `202 Accepted`. A bounded background worker pool extracts, chunks, embeds, and indexes the document.
 - **Semantic search:** Vector similarity search (`POST /api/v1/retrieve`) returns matching passages from indexed documents.
 - **Grounded answers with citations:** Question answering (`POST /api/v1/query`) cites sources as `[S1]`, `[S2]` or abstains when relevant context is missing.
 
@@ -52,25 +52,19 @@ DevGuide is a local developer documentation assistant built with Retrieval-Augme
 
 ## Running the Application
 
-Run the API server and the ingestion worker in two separate terminals (with `.venv` activated in each):
-
-**Terminal 1 — API Server:**
+Run the FastAPI server (with the in-process worker pool managed automatically through FastAPI's lifespan) in a single terminal (with `.venv` activated):
 
 ```bash
 uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-**Terminal 2 — Ingestion Worker:**
-
-```bash
-python -m worker.main
-```
+For the default local setup, run a single Uvicorn process as shown above. If you run multiple Uvicorn worker processes or multiple API instances, each process owns its own bounded worker pool and PostgreSQL atomic claiming (`SELECT ... FOR UPDATE SKIP LOCKED`) protects against duplicate processing.
 
 ## Usage
 
 1. Open Swagger UI at `http://127.0.0.1:8000/docs`.
 2. Upload a file (for example, `sample_docs/quickstart.md`) using `POST /api/v1/documents` and note the returned document `id`.
-3. Check `GET /api/v1/documents/{document_id}` until `ingestion_status` changes from `queued` / `processing` to `ready`.
+3. Check `GET /api/v1/documents/{document_id}` until `ingestion_status` becomes `ready` or `failed`.
 4. Ask a question using `POST /api/v1/query` (for example, `{"question": "How do I start the API server?"}`) to get a cited answer.
 
 ## API Endpoints
@@ -89,6 +83,6 @@ python -m worker.main
 
 ## Limitations
 
-- **Local execution:** Both the API and worker run locally and are not deployed.
+- **Local execution:** The FastAPI application and its in-process worker pool run locally and are not deployed.
 - **No authentication or multi-tenancy:** All requests share a single knowledge base.
 - **No OCR:** Image-only PDFs cannot be extracted and will fail ingestion.

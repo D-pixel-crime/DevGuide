@@ -105,6 +105,23 @@ def get_ingestion_service(
     )
 
 
+def _wake_worker_runtime(request: Request) -> None:
+    """Best-effort wakeup of the in-process worker scheduler after a committed enqueue."""
+    runtime = getattr(request.app.state, "worker_runtime", None)
+    if runtime is None:
+        return
+    wake_fn = getattr(runtime, "wake", None)
+    if not callable(wake_fn):
+        return
+    try:
+        wake_fn()
+    except Exception as exc:
+        logger.warning(
+            "Failed to wake worker runtime after document enqueue: %s",
+            type(exc).__name__,
+        )
+
+
 @router.post(
     "/documents",
     response_model=DocumentResponse,
@@ -119,6 +136,7 @@ def get_ingestion_service(
     },
 )
 def upload_document(
+    request: Request,
     file: UploadFile = File(...),
     service: IngestionService = Depends(get_ingestion_service),
     settings: Settings = Depends(get_app_settings),
@@ -129,6 +147,7 @@ def upload_document(
         content = read_upload_file_bytes(file, max_bytes=max_bytes)
         filename = file.filename or ""
         document = service.enqueue_document(filename=filename, content=content)
+        _wake_worker_runtime(request)
         return DocumentResponse.model_validate(document)
     except FileSizeLimitExceededError as exc:
         raise HTTPException(
@@ -310,11 +329,13 @@ def delete_document(
 )
 def retry_document(
     document_id: str,
+    request: Request,
     service: IngestionService = Depends(get_ingestion_service),
 ) -> DocumentResponse:
     """Re-queue a failed document so the ingestion worker retries processing."""
     try:
         document = service.retry_document(document_id)
+        _wake_worker_runtime(request)
         return DocumentResponse.model_validate(document)
     except DocumentNotFoundError as exc:
         raise HTTPException(

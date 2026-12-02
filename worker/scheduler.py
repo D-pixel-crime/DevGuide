@@ -1,4 +1,4 @@
-"""PostgreSQL-backed job scheduler polling and dispatching to the bounded channel."""
+"""PostgreSQL-backed job scheduler with event-driven wakeup and recovery scans."""
 
 import threading
 from typing import Optional
@@ -13,7 +13,7 @@ logger = get_logger("worker.scheduler")
 
 
 class JobScheduler:
-    """Periodically polls PostgreSQL for due queued jobs and expired leases.
+    """Dispatches due PostgreSQL jobs to the bounded channel on wakeups and recovery scans.
 
     Uses atomic PostgreSQL claiming (SELECT ... FOR UPDATE SKIP LOCKED) and bounds
     claims to available worker execution slots (accounting for buffered and active
@@ -115,13 +115,13 @@ class JobScheduler:
         stop_event: threading.Event,
         wakeup_event: Optional[threading.Event] = None,
     ) -> None:
-        """Poll PostgreSQL periodically until stop_event is set without busy-looping when idle."""
-        poll_interval = self._settings.WORKER_POLL_INTERVAL_SECONDS
+        """Run initial recovery scan, then wait for wakeup events or recovery interval."""
+        recovery_interval = self._settings.WORKER_RECOVERY_INTERVAL_SECONDS
         wake = wakeup_event if wakeup_event is not None else threading.Event()
 
         logger.info(
-            "Scheduler started (poll_interval=%.2fs, workers=%d, channel_capacity=%d, lease_duration=%ds)",
-            poll_interval,
+            "Scheduler started (recovery_interval=%.2fs, workers=%d, channel_capacity=%d, lease_duration=%ds)",
+            recovery_interval,
             self._settings.WORKER_CONCURRENCY,
             self._channel.capacity,
             self._settings.WORKER_LEASE_DURATION_SECONDS,
@@ -134,24 +134,24 @@ class JobScheduler:
             available_before = self._available_execution_slots()
 
             if available_before <= 0:
-                wake.wait(timeout=poll_interval)
+                wake.wait(timeout=recovery_interval)
                 continue
 
             try:
                 dispatched = self.poll_once()
             except Exception as exc:
                 logger.error("Scheduler poll failed: %s", type(exc).__name__)
-                stop_event.wait(timeout=poll_interval)
+                wake.wait(timeout=recovery_interval)
                 continue
 
             if stop_event.is_set():
                 break
 
             if dispatched < available_before:
-                # No additional due work was returned by PostgreSQL; sleep until next poll.
-                stop_event.wait(timeout=poll_interval)
+                # No additional due work was returned by PostgreSQL; wait for wakeup or recovery scan.
+                wake.wait(timeout=recovery_interval)
             elif self._available_execution_slots() == 0:
-                # Worker pool or channel is at capacity; wait until a job finishes or poll_interval elapses.
-                wake.wait(timeout=poll_interval)
+                # Worker pool or channel is at capacity; wait until a job finishes or recovery interval elapses.
+                wake.wait(timeout=recovery_interval)
 
         logger.info("Scheduler stopped")

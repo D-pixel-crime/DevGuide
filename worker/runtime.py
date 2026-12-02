@@ -1,4 +1,4 @@
-"""Independent ingestion worker process runtime owning pool, scheduler, channel, and workers."""
+"""In-process ingestion worker runtime sharing the FastAPI PostgreSQL pool."""
 
 import threading
 import time
@@ -19,7 +19,10 @@ logger = get_logger("worker.runtime")
 
 
 class WorkerRuntime:
-    """Manages the standalone worker process lifecycle: DB pool, channel, scheduler, and worker pool."""
+    """Manages the in-process worker lifecycle: scheduler, channel, and bounded worker pool.
+
+    Uses a shared PostgresDatabase instance whose open/close lifecycle is owned by FastAPI.
+    """
 
     def __init__(
         self,
@@ -30,19 +33,14 @@ class WorkerRuntime:
         embedding_adapter: Optional[GeminiEmbeddingAdapter] = None,
     ) -> None:
         self._settings = settings if settings is not None else get_settings()
-        pool_size = max(
-            self._settings.DB_POOL_MAX_SIZE,
-            self._settings.WORKER_CONCURRENCY + 2,
-        )
-        self._db = (
-            db
-            if db is not None
-            else PostgresDatabase(
-                db_url=self._settings.SUPABASE_DB_URL,
-                max_size=pool_size,
-                settings=self._settings,
+        if db is not None:
+            self._db = db
+        elif repository is not None:
+            self._db = repository.db
+        else:
+            raise ValueError(
+                "WorkerRuntime requires a shared PostgresDatabase instance via 'db' or 'repository'"
             )
-        )
         self._repository = (
             repository
             if repository is not None
@@ -75,7 +73,7 @@ class WorkerRuntime:
         )
         self._stop_event = threading.Event()
         self._wakeup_event = threading.Event()
-        self._stop_lock = threading.Lock()
+        self._lifecycle_lock = threading.Lock()
         self._scheduler_thread: Optional[threading.Thread] = None
         self._worker_threads: list[threading.Thread] = []
         self._started = False
@@ -98,35 +96,34 @@ class WorkerRuntime:
 
     @property
     def db(self) -> PostgresDatabase:
-        """Worker-owned PostgreSQL pool manager."""
+        """Shared PostgreSQL pool manager (lifecycle owned by FastAPI)."""
         return self._db
 
     def start(self) -> None:
-        """Open the worker PostgreSQL pool and start worker pool and scheduler threads."""
-        if self._started:
-            return
+        """Start the bounded worker pool and scheduler threads using the shared pool."""
+        with self._lifecycle_lock:
+            if self._started or self._stopped:
+                return
 
-        self._db.open()
+            self._worker_threads = []
+            for idx in range(self._settings.WORKER_CONCURRENCY):
+                thread = threading.Thread(
+                    target=self._worker_loop,
+                    args=(idx,),
+                    name=f"devguide-worker-{idx}",
+                    daemon=False,
+                )
+                thread.start()
+                self._worker_threads.append(thread)
 
-        self._worker_threads = []
-        for idx in range(self._settings.WORKER_CONCURRENCY):
-            thread = threading.Thread(
-                target=self._worker_loop,
-                args=(idx,),
-                name=f"devguide-worker-{idx}",
+            self._scheduler_thread = threading.Thread(
+                target=self._scheduler.run_forever,
+                args=(self._stop_event, self._wakeup_event),
+                name="devguide-scheduler",
                 daemon=False,
             )
-            thread.start()
-            self._worker_threads.append(thread)
-
-        self._scheduler_thread = threading.Thread(
-            target=self._scheduler.run_forever,
-            args=(self._stop_event, self._wakeup_event),
-            name="devguide-scheduler",
-            daemon=False,
-        )
-        self._scheduler_thread.start()
-        self._started = True
+            self._scheduler_thread.start()
+            self._started = True
 
         logger.info(
             "Worker runtime started (workers=%d, channel_capacity=%d)",
@@ -134,16 +131,18 @@ class WorkerRuntime:
             self._settings.WORKER_CHANNEL_CAPACITY,
         )
 
+    def wake(self) -> bool:
+        """Signal the scheduler to wake immediately if the runtime is running."""
+        if not self._started or self._stopped or self._stop_event.is_set():
+            return False
+        self._wakeup_event.set()
+        return True
+
     def request_stop(self) -> None:
         """Signal scheduler and workers to begin graceful shutdown."""
         self._stop_event.set()
         self._wakeup_event.set()
         self._channel.close()
-
-    def wait(self) -> None:
-        """Block until shutdown is requested."""
-        while not self._stop_event.is_set():
-            self._stop_event.wait(timeout=1.0)
 
     def _alive_thread_names(self) -> list[str]:
         names: list[str] = []
@@ -155,27 +154,34 @@ class WorkerRuntime:
         return names
 
     def stop(self, timeout: Optional[float] = None) -> bool:
-        """Stop claiming jobs, release buffered jobs, wait for all threads, and safely close DB.
+        """Stop claiming jobs, release buffered jobs, and wait for all threads to exit.
 
-        Never closes the PostgreSQL pool while any scheduler, worker, or lease-renewal
-        thread can still access it.
+        Does not close the shared PostgreSQL pool; the owning FastAPI lifespan must
+        close the pool only after stop() returns.
 
         Returns:
             True if all threads exited within shutdown_timeout, False if shutdown
             timeout was exceeded and the runtime waited for remaining threads before
-            closing the PostgreSQL pool.
+            returning.
         """
-        with self._stop_lock:
+        with self._lifecycle_lock:
             if self._stopped:
                 return True
             self._stopped = True
+            was_started = self._started
+
+        self.request_stop()
+        if (
+            not was_started
+            and not self._alive_thread_names()
+            and self._processor.active_lease_renewer_count() == 0
+        ):
+            return True
 
         shutdown_timeout = (
             timeout if timeout is not None else self._settings.WORKER_SHUTDOWN_TIMEOUT_SECONDS
         )
         logger.info("Stopping worker runtime (timeout=%.1fs)...", shutdown_timeout)
-
-        self.request_stop()
 
         deadline = time.monotonic() + shutdown_timeout
 
@@ -198,8 +204,8 @@ class WorkerRuntime:
         if timed_out:
             logger.warning(
                 "Shutdown timeout (%.1fs) reached while threads remain active "
-                "(threads=%s, active_lease_renewers=%d); keeping PostgreSQL pool open "
-                "until all in-flight work exits",
+                "(threads=%s, active_lease_renewers=%d); waiting for all in-flight work "
+                "before returning",
                 shutdown_timeout,
                 alive_threads,
                 active_renewers,
@@ -211,15 +217,12 @@ class WorkerRuntime:
                     thread.join()
             self._processor.wait_for_active_renewers()
             self._drain_and_release_buffered()
-            self._db.close()
             logger.warning(
-                "All in-flight worker and lease-renewal threads exited after shutdown timeout; "
-                "PostgreSQL pool closed"
+                "All in-flight worker and lease-renewal threads exited after shutdown timeout"
             )
             return False
 
         self._processor.wait_for_active_renewers()
-        self._db.close()
         logger.info("Worker runtime stopped cleanly")
         return True
 

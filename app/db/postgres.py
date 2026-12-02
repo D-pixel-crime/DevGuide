@@ -69,9 +69,16 @@ class PostgresDatabase:
         self._explicit_max_size = max_size
         self._settings = settings
         self._pool = pool
+        self._injected_pool = pool is not None
         self._open_timeout = open_timeout
         self._lock = threading.Lock()
-        self._opened = pool is not None
+        if pool is not None:
+            pool_unopened = bool(
+                getattr(pool, "closed", False) and not getattr(pool, "_opened", True)
+            )
+            self._opened = not pool_unopened
+        else:
+            self._opened = False
         self._closed = False
 
     def _resolve_settings(self) -> Settings:
@@ -128,18 +135,33 @@ class PostgresDatabase:
             timeout=self._open_timeout,
         )
 
+    @staticmethod
+    def _is_pool_permanently_closed(pool: Any) -> bool:
+        """Return True if a ConnectionPool has already been opened and closed."""
+        return bool(getattr(pool, "closed", False) and getattr(pool, "_opened", False))
+
     def open(self) -> None:
-        """Initialize and open the shared connection pool."""
+        """Initialize and open the shared connection pool without blocking on startup."""
         with self._lock:
             if self._opened and not self._closed:
-                return
+                if self._pool is not None and not self._is_pool_permanently_closed(self._pool):
+                    return
+                self._opened = False
+                self._closed = True
+
+            if self._pool is not None and (
+                self._closed or self._is_pool_permanently_closed(self._pool)
+            ):
+                if self._injected_pool:
+                    raise DatabaseConnectionError("PostgreSQL connection pool is closed")
+                self._pool = None
 
             if self._pool is None:
                 self._pool = self._build_pool()
 
             try:
                 if hasattr(self._pool, "open"):
-                    self._pool.open(wait=True, timeout=self._open_timeout)
+                    self._pool.open(wait=False)
                 self._opened = True
                 self._closed = False
                 logger.info(
@@ -147,8 +169,22 @@ class PostgresDatabase:
                     self.max_size,
                 )
             except (DatabaseConfigurationError, DatabaseConnectionError):
+                if (
+                    not self._injected_pool
+                    and self._pool is not None
+                    and self._is_pool_permanently_closed(self._pool)
+                ):
+                    self._pool = None
+                self._opened = False
                 raise
             except (psycopg.OperationalError, PoolTimeout) as exc:
+                if (
+                    not self._injected_pool
+                    and self._pool is not None
+                    and self._is_pool_permanently_closed(self._pool)
+                ):
+                    self._pool = None
+                self._opened = False
                 logger.error(
                     "PostgreSQL connection pool failed to open: %s",
                     type(exc).__name__,
@@ -157,6 +193,13 @@ class PostgresDatabase:
                     "PostgreSQL database is unavailable"
                 ) from exc
             except Exception as exc:
+                if (
+                    not self._injected_pool
+                    and self._pool is not None
+                    and self._is_pool_permanently_closed(self._pool)
+                ):
+                    self._pool = None
+                self._opened = False
                 logger.error(
                     "Unexpected error opening PostgreSQL connection pool: %s",
                     type(exc).__name__,
@@ -181,6 +224,8 @@ class PostgresDatabase:
                 finally:
                     self._closed = True
                     self._opened = False
+                    if not self._injected_pool:
+                        self._pool = None
 
     def _get_open_pool(self) -> Any:
         if not self._opened or self._closed or self._pool is None:
